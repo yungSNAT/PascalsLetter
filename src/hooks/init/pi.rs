@@ -83,6 +83,8 @@ const KNOWN_PI_PLUGIN_HASHES: &[&str] = &[
     "4539416fc4c9a84d60794252e0ffd3b29408970e5ecbd79f45b247e9a58a17a0",
     "711c4fb35d8b1abf98cfd439c721e82564eb67a2969c5ebfdec007b1eb373bb2",
     "dce7a5ceac8836a6830a19d7562a13d29e07e751cb71b24bb8c22fb3dd926fa4",
+    "cb9979fb2082cd3107be675aca87e95d9f3920080b85b7fab75247b91c338a44",
+    "6b4405419c4e60ad44d7bd296b179d32d759cfc824ddf8eeac45b4e3a03824d5",
 ];
 
 /// Resolve Pi config directory, honouring `PI_CODING_AGENT_DIR` override.

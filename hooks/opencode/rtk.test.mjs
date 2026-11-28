@@ -51,7 +51,9 @@ if (rest[0] === "--help") {
 if (sub !== "opencode") process.exit(3)
 
 const agent = rest[0] === "--agent" ? rest[1] : undefined
-const command = agent ? rest[2] : rest[0]
+const tail = agent ? rest.slice(2) : rest
+// the plugin passes a double dash before the command, as clap expects
+const command = tail[0] === "--" ? tail[1] : tail[0]
 
 if (process.env.MOCK_ECHO) {
   console.log(JSON.stringify({ command: JSON.stringify(process.argv.slice(2)) }))
@@ -203,13 +205,18 @@ test("argv is exact and shell-free, and the agent is forwarded", async () => {
     // `agent` is OpenCode 2.x's event.agent, which rtk applies as
     // agent.<name>.permission — without it an agent-scoped ask on `ls *` gets
     // silenced and an agent deny on `ls -la` never sees the command.
-    assert.equal(withAgent.input.command, '["opencode","--agent","build","ls -la && rm -rf /"]')
+    assert.equal(withAgent.input.command, '["opencode","--agent","build","--","ls -la && rm -rf /"]')
 
     const { hooks } = await captureServer()
     const noAgent = v1Output("ls -la && rm -rf /")
     // 1.x sends no agent field, so that path stays root-only.
     await hooks["tool.execute.before"](v1Input, noAgent)
-    assert.equal(noAgent.args.command, '["opencode","ls -la && rm -rf /"]')
+    assert.equal(noAgent.args.command, '["opencode","--","ls -la && rm -rf /"]')
+
+    // a command that looks like a flag still reaches rtk as the command
+    const flagLike = v1Output("--agent=plan")
+    await hooks["tool.execute.before"](v1Input, flagLike)
+    assert.equal(flagLike.args.command, '["opencode","--","--agent=plan"]')
   } finally {
     delete process.env.MOCK_ECHO
   }
