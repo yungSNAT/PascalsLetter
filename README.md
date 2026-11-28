@@ -9,7 +9,7 @@
 
 <div align="center">
 
-[![tests](https://github.com/yungSNAT/PascalsLetter/actions/workflows/coverage.yml/badge.svg?branch=develop)](https://github.com/yungSNAT/PascalsLetter/actions/workflows/coverage.yml) [![Codecov](https://codecov.io/gh/yungSNAT/PascalsLetter/graph/badge.svg)](https://codecov.io/gh/yungSNAT/PascalsLetter) [![CodeQL](https://github.com/yungSNAT/PascalsLetter/actions/workflows/codeql.yml/badge.svg?branch=develop)](https://github.com/yungSNAT/PascalsLetter/actions/workflows/codeql.yml) [![OSV-Scanner](https://github.com/yungSNAT/PascalsLetter/actions/workflows/osv-scanner.yml/badge.svg?branch=develop)](https://github.com/yungSNAT/PascalsLetter/actions/workflows/osv-scanner.yml) [![SonarCloud](https://sonarcloud.io/api/project_badges/measure?project=EquityBot_rgg&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=EquityBot_rgg)<br>
+[![tests](https://github.com/yungSNAT/PascalsLetter/actions/workflows/coverage.yml/badge.svg?branch=develop)](https://github.com/yungSNAT/PascalsLetter/actions/workflows/coverage.yml) [![Codecov](https://codecov.io/gh/yungSNAT/PascalsLetter/graph/badge.svg)](https://codecov.io/gh/yungSNAT/PascalsLetter) [![CodeQL](https://github.com/yungSNAT/PascalsLetter/actions/workflows/codeql.yml/badge.svg?branch=develop)](https://github.com/yungSNAT/PascalsLetter/actions/workflows/codeql.yml) [![OSV-Scanner](https://github.com/yungSNAT/PascalsLetter/actions/workflows/osv-scanner.yml/badge.svg?branch=develop)](https://github.com/yungSNAT/PascalsLetter/actions/workflows/osv-scanner.yml) [![SonarCloud](https://sonarcloud.io/api/project_badges/measure?project=EquityBot_rgg&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=EquityBot_rgg) [![Codacy](https://app.codacy.com/project/badge/Grade/4fc21eb723be461ea1635c9c898cd758?branch=develop)](https://app.codacy.com/gh/yungSNAT/PascalsLetter/dashboard?branch=develop)<br>
 [![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/yungSNAT/PascalsLetter.svg)](https://scorecard.dev/viewer/?uri=github.com/yungSNAT/PascalsLetter) [![SLSA build provenance](.github/assets/badges/slsa.svg)](https://github.com/yungSNAT/PascalsLetter/attestations)<br>
 [![Latest release](https://img.shields.io/github/v/release/yungSNAT/PascalsLetter?style=flat&label=release&labelColor=000000&color=66023C)](https://github.com/yungSNAT/PascalsLetter/releases/latest) [![rust: 1.91+](.github/assets/badges/rust.svg)](https://www.rust-lang.org/) [![licence: Apache-2.0 AND BUSL-1.1](.github/assets/badges/licence.svg)](#licence) [![fork of: RTK](.github/assets/badges/fork-of.svg)](https://github.com/rtk-ai/rtk)
 
@@ -89,7 +89,7 @@ Restart your agent after `rtk init`, ask it to run `git status`, then run:
 
 ```bash
 rtk gain --history        # ends with the last 10 commands rtk ran, newest first
-rtk init --show           # the hooks rtk installed for Claude Code, OpenCode and Cursor
+rtk init --show           # show installed hooks
 rtk init --show --codex
 rtk discover              # Claude Code: commands rtk handles that ran without it
 ```
@@ -222,26 +222,25 @@ Four strategies applied per command type:
 
 ### Supported AI Tools
 
-RTK supports 18 AI coding tools. Each integration rewrites shell commands to `rtk` equivalents, reducing the bash output the agent reads where the agent supports command interception.
+Each integration rewrites shell commands to `rtk` equivalents, reducing the bash output the agent reads where the agent supports command interception.
 
 | Tool | Install | Method |
 |------|---------|--------|
 | **Claude Code** | `rtk init -g` | PreToolUse hook (native binary) |
+| **Codex** | `rtk init -g --codex` | PreToolUse hook (`updatedInput`) + AGENTS.md |
+| **Google Antigravity** | `rtk init --agent antigravity` / `rtk init -g --agent antigravity` | .agents/plugins/rtk/ (project) or ~/.gemini/config/plugins/rtk/ (global): plugin.json, hooks.json, rules/AGENTS.md |
+| **Hermes Agent** | `rtk init --agent hermes` | Python plugin adapter (terminal command mutation via `rtk rewrite`) |
 | **GitHub Copilot (VS Code)** | `rtk init -g --copilot` | PreToolUse hook, transparent rewrite |
 | **GitHub Copilot CLI** | `rtk init -g --copilot` | PreToolUse deny-with-suggestion (CLI limitation) |
-| **Cursor** | `rtk init -g --agent cursor` | preToolUse hook (hooks.json) |
 | **Gemini CLI** | `rtk init -g --gemini` | BeforeTool hook |
-| **Codex** | `rtk init -g --codex` | PreToolUse hook (`updatedInput`) + AGENTS.md |
 | **Windsurf** | `rtk init -g --agent windsurf` | .windsurfrules (project-scoped) |
 | **Cline / Roo Code** | `rtk init --agent cline` | .clinerules (project-scoped) |
 | **OpenCode** | `rtk init -g --opencode` | Plugin TS (execute.before / tool.execute.before), needs 1.18.29 or newer |
 | **OpenClaw** | `openclaw plugins install ./openclaw` | Plugin TS (before_tool_call) |
 | **Pi** | `rtk init -g --agent pi` (global) | TypeScript extension (tool_call) |
 | **Oh My Pi (OMP)** | `rtk init -g --agent omp` (global) / `rtk init --agent omp` (project) | TypeScript extension (tool_call, shared with Pi) |
-| **Hermes** | `rtk init --agent hermes` | Python plugin adapter (terminal command mutation via `rtk rewrite`) |
 | **Mistral Vibe** | `rtk init -g --agent vibe` | `pre_tool` hook (hooks.toml) |
 | **Kilo Code** | `rtk init --agent kilocode` | .kilocode/rules/rtk-rules.md (project-scoped) |
-| **Google Antigravity** | `rtk init --agent antigravity` / `rtk init -g --agent antigravity` | .agents/plugins/rtk/ (project) or ~/.gemini/config/plugins/rtk/ (global): plugin.json, hooks.json, rules/AGENTS.md |
 | **Kimi AI** | `rtk init --agent kimi` | AGENTS.md (project-scoped) |
 | **Factory Droid** | `rtk init -g --agent droid` (or per-project) | PreToolUse hook in `~/.factory/hooks.json` (matcher `Execute`) |
 | **Trae** | `rtk init --agent trae` | Native `PreToolUse` hook in `.trae/hooks.json` (`RunCommand`) |
