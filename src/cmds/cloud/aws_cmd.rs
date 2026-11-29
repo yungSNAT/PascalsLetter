@@ -2482,13 +2482,19 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_s3_transfer_says_how_many_errors_it_leaves_out() {
-        let output: String = (1..=12)
-            .map(|i| format!("error: failed to upload file{i}.txt\n"))
+    fn test_filter_s3_transfer_prints_every_error_line() {
+        // Each error line names a file that did not transfer, so none may be dropped.
+        let lines: Vec<String> = (1..=12)
+            .map(|i| {
+                format!(
+                    "upload failed: ./file{i}.txt to s3://b/file{i}.txt An error occurred \
+                     (AccessDenied) when calling the PutObject operation: Access Denied"
+                )
+            })
             .collect();
+        let output = lines.join("\n");
         let result = filter_s3_transfer(&output);
-        assert_eq!(result.text.lines().count(), 11, "{}", result.text);
-        assert_eq!(result.text.lines().last(), Some("... +2 more errors"));
+        assert_eq!(result.text, output);
     }
 
     #[test]
