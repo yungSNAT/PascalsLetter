@@ -524,7 +524,7 @@ fn gh_login() -> Result<String> {
     Ok(login)
 }
 
-fn private_repo_exists(full: &str) -> Result<bool> {
+fn repo_exists_with_visibility(full: &str, visibility: &str) -> Result<bool> {
     let out = std::process::Command::new("gh")
         .args([
             "api",
@@ -549,8 +549,8 @@ fn private_repo_exists(full: &str) -> Result<bool> {
         .or_else(|| response.split_once("\n\n"))
         .map(|(_, body)| body.trim());
     anyhow::ensure!(
-        out.status.success() && status == Some("200") && body == Some("private"),
-        "Cannot verify that {full} is private. Choose a private repository before publishing."
+        out.status.success() && status == Some("200") && body == Some(visibility),
+        "Cannot verify that {full} is {visibility}. Choose a {visibility} repository before publishing."
     );
     Ok(true)
 }
@@ -843,17 +843,7 @@ fn publish_repo(
     }
 
     let full = format!("{login}/{repo}");
-    let exists = if private {
-        private_repo_exists(&full)?
-    } else {
-        gh(&gh_args(&[
-            "api",
-            &format!("repos/{full}"),
-            "--jq",
-            ".name",
-        ]))
-        .is_ok()
-    };
+    let exists = repo_exists_with_visibility(&full, visibility)?;
     let headline = card.headline();
     let desc = description(&login, &repo, headline.as_deref());
 
@@ -896,20 +886,14 @@ fn publish_repo(
             "create",
             &repo,
             &format!("--{visibility}"),
-            "--description",
-            &desc,
         ]))
         .context("gh repo create")?;
     }
-    if private {
-        anyhow::ensure!(
-            private_repo_exists(&full)?,
-            "Cannot verify that {full} is private. Try again before publishing."
-        );
-    }
-    if exists {
-        gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
-    }
+    anyhow::ensure!(
+        repo_exists_with_visibility(&full, visibility)?,
+        "Cannot verify that {full} is {visibility}. Try again before publishing."
+    );
+    gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
     // The topic is the discovery channel — meaningless on a private repo,
     // where it would only suggest a listing that never happens.
     if !private
