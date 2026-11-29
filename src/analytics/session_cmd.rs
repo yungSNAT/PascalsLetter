@@ -939,6 +939,33 @@ mod tests {
         assert_eq!(program("cd app\ncargo test"), "cargo");
         assert_eq!(program("# build\ncargo build"), "cargo");
         assert_eq!(program("(cd x && make)"), "make");
+        // A substitution is an argument, never the call's program.
+        assert_eq!(
+            program("cd $(git rev-parse --show-toplevel) && cargo test"),
+            "cargo"
+        );
+        assert_eq!(program("X=$(pwd) make"), "make");
+        assert_eq!(program("FOO=$(date +%s) cargo test"), "cargo");
+        assert_eq!(program("X=`pwd` make"), "make");
+        assert_eq!(
+            program("cd $(dirname $(git rev-parse --show-toplevel)) && cargo test"),
+            "cargo"
+        );
+        assert_eq!(program("N=$((1+2)) make"), "make");
+        assert_eq!(program("diff <(sort a) <(sort b)"), "diff");
+    }
+
+    #[test]
+    fn test_bash_program_names_a_part_as_typed_where_the_hook_leaves_it() {
+        // The hook rewrites the whole command or leaves it; `rtk read` is never
+        // a pipeline stage, and a heredoc leaves the whole command as typed.
+        assert_eq!(program("cat src/main.rs | sort"), "cat");
+        assert_eq!(program("cat src/main.rs | grep foo"), "cat");
+        assert_eq!(
+            program("cat notes.txt && python3 - <<'EOF'\nprint(1)\nEOF"),
+            "cat"
+        );
+        assert_eq!(program("cat src/main.rs"), "read");
     }
 
     #[test]
@@ -951,6 +978,8 @@ mod tests {
     fn test_bash_program_names_a_wrapped_rewrite_after_its_wrapper() {
         // The shell runs `timeout 60 rtk cargo test`, so RTK records `rtk cargo test`.
         assert_eq!(program("timeout 60 cargo test"), "cargo");
+        // The hook leaves a wrapper whose prefix holds the word `rtk` as typed.
+        assert_eq!(program("time -o rtk cargo test"), "time");
     }
 
     #[test]
