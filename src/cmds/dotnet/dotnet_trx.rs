@@ -825,6 +825,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn trx_snapshot_checks_the_target_of_an_existing_link_for_freshness() {
+        let scratch = crate::core::test_isolation::tempdir();
+        let results = scratch.path().join("results");
+        fs::create_dir(&results).unwrap();
+        let first = scratch.path().join("first.trx");
+        let second = scratch.path().join("second.trx");
+        fs::write(&first, UNTIMED_TRX).unwrap();
+        fs::write(&second, UNTIMED_TRX.replace('1', "2")).unwrap();
+        let alias = results.join("alias.trx");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let run = TrxRun::start([results.as_path()]);
+        set_mtime(&second, run.started_at - Duration::from_secs(2));
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        assert!(run.parse_file(&alias).is_none());
+
+        set_mtime(&second, run.started_at + Duration::from_secs(2));
+        assert_eq!(run.parse_file(&alias).unwrap().passed, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn trx_snapshot_rejects_a_missing_directory_replaced_with_a_link() {
         let root = crate::core::test_isolation::tempdir();
         let target = crate::core::test_isolation::tempdir();
@@ -863,6 +886,38 @@ mod tests {
                 .passed,
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_accepts_nested_reports_through_a_stable_results_directory() {
+        let scratch = crate::core::test_isolation::tempdir();
+        let original = scratch.path().join("original");
+        let stable = scratch.path().join("stable");
+        let alias = scratch.path().join("results");
+        let alternate = scratch.path().join("other");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&stable).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let run = TrxRun::start([alias.as_path(), stable.as_path(), scratch.path()]);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&stable, &alias).unwrap();
+        std::os::unix::fs::symlink(&stable, &alternate).unwrap();
+        fs::create_dir(stable.join("nested")).unwrap();
+        let current = stable.join("nested/current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at + Duration::from_secs(2));
+
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+        assert!(run.parse_file(&alias.join("nested/current.trx")).is_none());
+        assert!(
+            run.parse_file(&alternate.join("nested/current.trx"))
+                .is_none()
+        );
+
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert!(run.parse_file(&current).is_none());
     }
 
     #[cfg(unix)]
