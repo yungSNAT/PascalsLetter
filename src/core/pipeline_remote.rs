@@ -540,22 +540,43 @@ fn repo_exists_with_visibility(full: &str, visibility: &str) -> Result<bool> {
         .lines()
         .next()
         .and_then(|line| line.strip_prefix("HTTP/"))
-        .and_then(|line| line.split_ascii_whitespace().nth(1));
-    if !out.status.success() && status == Some("404") {
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    if !out.status.success() && status == Some(404) {
         return Ok(false);
     }
     let body = response
         .split_once("\r\n\r\n")
         .or_else(|| response.split_once("\n\n"))
         .map(|(_, body)| body.trim());
+    if !out.status.success() || status != Some(200) {
+        let response = status.map_or_else(
+            || "no HTTP status".to_string(),
+            |code| format!("HTTP {code}"),
+        );
+        anyhow::bail!(
+            "Cannot verify that {full} is {visibility}. The visibility lookup returned {response}."
+        );
+    }
+    let actual = body
+        .filter(|body| matches!(*body, "public" | "private" | "internal"))
+        .with_context(|| format!("Cannot verify that {full} is {visibility}. GitHub returned no recognised visibility."))?;
     anyhow::ensure!(
-        out.status.success() && status == Some("200") && body == Some(visibility),
-        "Cannot verify that {full} is {visibility}. Choose a {visibility} repository before publishing."
+        actual == visibility,
+        "Cannot verify that {full} is {visibility}. GitHub reports {actual} visibility."
     );
     Ok(true)
 }
 
-fn try_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<()> {
+fn require_repo_visibility(full: &str, visibility: &str) -> Result<()> {
+    anyhow::ensure!(
+        repo_exists_with_visibility(full, visibility)?,
+        "Cannot verify that {full} is {visibility}. The repository was not found."
+    );
+    Ok(())
+}
+
+fn gh_put_file_args(full: &str, path: &str, content: &str, message: &str) -> Vec<String> {
     let existing_sha = gh(&gh_args(&[
         "api",
         &format!("repos/{full}/contents/{path}"),
@@ -578,14 +599,19 @@ fn try_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<
         args.push("-f".to_string());
         args.push(format!("sha={sha}"));
     }
-    gh(&args)?;
-    Ok(())
+    args
 }
 
 /// Each attempt re-reads the file's current sha, so a PUT whose response was
 /// lost in transit (server applied it, client saw a network error) succeeds
 /// on the retry instead of failing the sha precondition.
-fn gh_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<()> {
+fn gh_put_file(
+    full: &str,
+    visibility: &str,
+    path: &str,
+    content: &str,
+    message: &str,
+) -> Result<()> {
     let mut last: Option<anyhow::Error> = None;
     for attempt in 0..3u32 {
         if attempt > 0 {
@@ -595,8 +621,10 @@ fn gh_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<(
             );
             std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
         }
-        match try_put_file(full, path, content, message) {
-            Ok(()) => return Ok(()),
+        let args = gh_put_file_args(full, path, content, message);
+        require_repo_visibility(full, visibility)?;
+        match gh(&args) {
+            Ok(_) => return Ok(()),
             Err(e) => last = Some(e),
         }
     }
@@ -889,41 +917,45 @@ fn publish_repo(
         ]))
         .context("gh repo create")?;
     }
-    anyhow::ensure!(
-        repo_exists_with_visibility(&full, visibility)?,
-        "Cannot verify that {full} is {visibility}. Try again before publishing."
-    );
+    require_repo_visibility(&full, visibility)?;
     gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
     // The topic is the discovery channel — meaningless on a private repo,
     // where it would only suggest a listing that never happens.
-    if !private
-        && let Err(e) = gh(&gh_args(&[
+    if !private {
+        require_repo_visibility(&full, visibility)?;
+        if let Err(e) = gh(&gh_args(&[
             "repo",
             "edit",
             &full,
             "--add-topic",
             "rtk-pipeline",
-        ]))
-    {
-        eprintln!("rtk: could not add the rtk-pipeline topic (search/leaderboard listing): {e}");
+        ])) {
+            eprintln!(
+                "rtk: could not add the rtk-pipeline topic (search/leaderboard listing): {e}"
+            );
+        }
     }
     let message = if exists {
         "update pipeline"
     } else {
         "publish pipeline"
     };
-    let upload = gh_put_file(&full, "pipeline.toml", &toml_text, message).and_then(|_| {
-        gh_put_file(
-            &full,
-            "README.md",
-            &repo_readme(card_md, &full, headline.as_deref()),
-            message,
-        )
-    });
+    let upload =
+        gh_put_file(&full, visibility, "pipeline.toml", &toml_text, message).and_then(|_| {
+            gh_put_file(
+                &full,
+                visibility,
+                "README.md",
+                &repo_readme(card_md, &full, headline.as_deref()),
+                message,
+            )
+        });
     if let Err(e) = upload {
         eprintln!("rtk: {e:#}");
         eprintln!();
-        eprintln!("The repo exists but its files are incomplete. Re-run when the network is back:");
+        eprintln!(
+            "The repo exists but its files are incomplete. Check the error above and re-run:"
+        );
         eprintln!("  rtk pipeline share publish");
         eprintln!("It finds the same repo and finishes the upload — same link, no duplicate.");
         return Ok(1);

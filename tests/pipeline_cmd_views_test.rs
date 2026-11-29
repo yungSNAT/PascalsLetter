@@ -1229,15 +1229,36 @@ fn publish_rechecks_selected_repository_visibility_before_writing() {
             b"2",
             "private",
             "private",
+            "public-after-edit",
+            "verify\nverify\nedit\nverify\n",
+        ),
+        (
+            b"2",
             "private",
-            "verify\nverify\nedit\npipeline\nreadme\n",
+            "private",
+            "public-after-pipeline",
+            "verify\nverify\nedit\nverify\npipeline\nverify\n",
+        ),
+        (
+            b"1",
+            "public",
+            "public",
+            "private-after-edit",
+            "verify\nverify\nedit\nverify\n",
+        ),
+        (
+            b"2",
+            "private",
+            "private",
+            "private",
+            "verify\nverify\nedit\nverify\npipeline\nverify\nreadme\n",
         ),
         (
             b"2",
             "private",
             "missing",
             "private",
-            "verify\ncreate\nverify\nedit\npipeline\nreadme\n",
+            "verify\ncreate\nverify\nedit\nverify\npipeline\nverify\nreadme\n",
         ),
         (
             b"2",
@@ -1253,14 +1274,14 @@ fn publish_rechecks_selected_repository_visibility_before_writing() {
             "public",
             "public",
             "public",
-            "verify\nverify\nedit\ntopic\npipeline\nreadme\n",
+            "verify\nverify\nedit\nverify\ntopic\nverify\npipeline\nverify\nreadme\n",
         ),
         (
             b"1",
             "public",
             "missing",
             "public",
-            "verify\ncreate\nverify\nedit\ntopic\npipeline\nreadme\n",
+            "verify\ncreate\nverify\nedit\nverify\ntopic\nverify\npipeline\nverify\nreadme\n",
         ),
     ] {
         let home = Home::with_pipeline("[pipeline]\nname = \"tidy\"\nextends = \"rtk:default\"\n");
@@ -1277,7 +1298,12 @@ case "$*" in
   'api repos/fixture-owner/rtk-pipeline-tidy --include --jq .visibility')
     printf '%s\n' verify >> actions
     if [ -f checked ]; then
-      visibility=$CONFIRMED_VISIBILITY
+      case "$CONFIRMED_VISIBILITY" in
+        public-after-edit) if [ -f did-edit ]; then visibility=public; else visibility=private; fi ;;
+        public-after-pipeline) if [ -f did-pipeline ]; then visibility=public; else visibility=private; fi ;;
+        private-after-edit) if [ -f did-edit ]; then visibility=private; else visibility=public; fi ;;
+        *) visibility=$CONFIRMED_VISIBILITY ;;
+      esac
     else
       : > checked
       visibility=$INITIAL_VISIBILITY
@@ -1291,9 +1317,9 @@ case "$*" in
   'api repos/fixture-owner/rtk-pipeline-tidy/contents/'*) printf '%s\n' fixture-sha ;;
   "repo create rtk-pipeline-tidy --$SELECTED_VISIBILITY") printf '%s\n' create >> actions ;;
   "repo create rtk-pipeline-tidy --$SELECTED_VISIBILITY --description "*) printf '%s\n' create-with-description >> actions ;;
-  'repo edit fixture-owner/rtk-pipeline-tidy --description '*) printf '%s\n' edit >> actions ;;
+  'repo edit fixture-owner/rtk-pipeline-tidy --description '*) printf '%s\n' edit >> actions; : > did-edit ;;
   'repo edit fixture-owner/rtk-pipeline-tidy --add-topic rtk-pipeline') printf '%s\n' topic >> actions ;;
-  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/pipeline.toml '*) printf '%s\n' pipeline >> actions ;;
+  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/pipeline.toml '*) printf '%s\n' pipeline >> actions; : > did-pipeline ;;
   'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/README.md '*) printf '%s\n' readme >> actions ;;
   *) exit 1 ;;
 esac
@@ -1320,8 +1346,7 @@ esac
                 (&confirmation, b"y\n"),
             ],
         );
-        let expected_success =
-            confirmed == visibility && (initial == visibility || initial == "missing");
+        let expected_success = actions.ends_with("readme\n");
         assert_eq!(
             run.success, expected_success,
             "{visibility} {initial} -> {confirmed}\n{}\n{}",
