@@ -157,8 +157,11 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 /// `cd app && cargo test` is cargo. The hook rewrites the whole command or
 /// none of it, so a part is named as RTK records it (`cat f` is `read`, for
 /// `rtk read`) only when the whole command's rewrite holds the part's; any
-/// other part is named as typed. `excluded` and `prefixes` are the hook's,
-/// compiled and normalised.
+/// other part is named as typed. A part whose rewrite recurs later in the
+/// whole rewrite counts as rewritten even if only the later copy was (`cat a |
+/// grep x && cat a` is read). A substitution in the program's place is named
+/// `(substitution)`. `excluded` and `prefixes` are the hook's, compiled and
+/// normalised.
 fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
     // The hook defers an unattestable command (a substitution among them) unrewritten.
     let hooked = (!unattestable_either_reading(command, ShellDialect::Posix))
@@ -183,6 +186,13 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
             }
         })
         .find(|program| !program.is_empty() && program != "cd")
+        .map(|program| {
+            if program == "…" {
+                "(substitution)".to_string()
+            } else {
+                program
+            }
+        })
         .unwrap_or_else(|| "(none)".to_string())
 }
 
@@ -219,7 +229,8 @@ fn blank_substitutions(command: &str) -> String {
 
 /// The byte after the substitution opening at `start`: past its closing
 /// backtick, or past the `)` that balances its `(`, quoted text skipped; the
-/// end of `bytes` when it never closes.
+/// end of `bytes` when it never closes. Only parentheses are balanced, so an
+/// unopened `)` such as a `case` pattern's ends the substitution early.
 fn substitution_end(bytes: &[u8], start: usize) -> usize {
     let backtick = bytes[start] == b'`';
     let mut depth = 0usize;
