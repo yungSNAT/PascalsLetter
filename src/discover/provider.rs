@@ -438,15 +438,16 @@ impl SessionProvider for ClaudeProvider {
     }
 
     fn tool_output_bytes(&self, path: &Path) -> Result<ToolOutputBytes> {
-        let (names, results, unparsed_lines) = Self::read_tool_results(path)?;
+        let log = Self::read_tool_results(path)?;
         Ok(ToolOutputBytes {
-            bash: results
+            bash: log
+                .bytes
                 .iter()
-                .filter(|(id, _)| names.get(*id).is_some_and(|name| name == "Bash"))
+                .filter(|(id, _)| log.names.get(*id).is_some_and(|name| name == "Bash"))
                 .map(|(_, len)| len)
                 .sum(),
-            all: results.values().sum(),
-            unparsed_lines,
+            all: log.bytes.values().sum(),
+            unparsed_lines: log.unparsed_lines,
         })
     }
 }
@@ -458,6 +459,16 @@ pub struct ToolTally {
     pub bytes: usize,
 }
 
+/// Tool calls and results read from a session log.
+struct ToolResults {
+    /// `tool_use_id` to tool name.
+    names: HashMap<String, String>,
+    /// `tool_use_id` to text bytes; a result repeated under one id counts once.
+    bytes: HashMap<String, usize>,
+    /// Lines that mention a call or result but could not be read.
+    unparsed_lines: usize,
+}
+
 /// Name of the tally for results whose `tool_use` block is not in the log.
 pub const UNNAMED_TOOL: &str = "(unnamed)";
 
@@ -466,23 +477,18 @@ impl ClaudeProvider {
     /// tools alike, with the count of lines that could not be read. A result
     /// whose call is not in the log counts under [`UNNAMED_TOOL`].
     pub fn tool_output_by_tool(&self, path: &Path) -> Result<(HashMap<String, ToolTally>, usize)> {
-        let (names, results, unparsed_lines) = Self::read_tool_results(path)?;
+        let log = Self::read_tool_results(path)?;
         let mut by_tool: HashMap<String, ToolTally> = HashMap::new();
-        for (id, bytes) in results {
-            let name = names.get(&id).map_or(UNNAMED_TOOL, String::as_str);
+        for (id, bytes) in log.bytes {
+            let name = log.names.get(&id).map_or(UNNAMED_TOOL, String::as_str);
             let tally = by_tool.entry(name.to_string()).or_default();
             tally.calls += 1;
             tally.bytes += bytes;
         }
-        Ok((by_tool, unparsed_lines))
+        Ok((by_tool, log.unparsed_lines))
     }
 
-    /// The tool calls in a session log (`tool_use_id` to tool name), the text bytes
-    /// of each result (a result repeated under one id counts once) and the number of
-    /// lines that mention a call or result but could not be read.
-    fn read_tool_results(
-        path: &Path,
-    ) -> Result<(HashMap<String, String>, HashMap<String, usize>, usize)> {
+    fn read_tool_results(path: &Path) -> Result<ToolResults> {
         let file =
             fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 
@@ -534,7 +540,11 @@ impl ClaudeProvider {
             }
         }
 
-        Ok((names, results, unparsed_lines))
+        Ok(ToolResults {
+            names,
+            bytes: results,
+            unparsed_lines,
+        })
     }
 }
 
@@ -982,7 +992,7 @@ mod tests {
     fn test_tool_output_by_tool_tallies_each_tool() {
         let jsonl = make_jsonl(&[
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a"}}]}}"#,
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"b"}}]}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"b"}}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"abc"},{"type":"tool_result","tool_use_id":"t2","content":"defg"}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"text","text":"hi"}]}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"zz"}]}}"#,

@@ -857,7 +857,7 @@ mod tests {
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","conte"#,
         ]);
         let second = log_file(&[
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"rtk cargo build"}},{"type":"tool_use","id":"u2","name":"Bash","input":{"command":"git log"}}]}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"rtk cargo build"}},{"type":"tool_use","id":"u2","name":"Bash","input":{"command":"git log"}},{"type":"tool_use","id":"u3","name":"Bash","input":{"command":"make"}}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"1234"},{"type":"tool_result","tool_use_id":"u2","content":"12"}]}}"#,
         ]);
         let missing = first.path().with_extension("missing");
@@ -892,6 +892,8 @@ mod tests {
             breakdown.by_program["git"],
             ToolTally { calls: 1, bytes: 2 }
         );
+        // A call with no logged result adds nothing.
+        assert!(!breakdown.by_program.contains_key("make"));
     }
 
     fn sample_breakdown() -> Breakdown {
