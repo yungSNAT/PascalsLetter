@@ -69,6 +69,8 @@ enum ExtensionShareStatus {
 }
 
 const KNOWN_PI_PLUGIN_HASHES: &[&str] = &[
+    // upstream rtk-ai/rtk 9748ac0d, the stock copy before its `rewrite --` fix
+    "a9bd68b0884ac83653f36eb59afc8b7bc9461c93e2746e7dc10f50f53570e7b9",
     "5e80e811e689adc9d5ae5a59d1d5702060ca0c10320fea7cffd83c659026f1c5",
     "2cbb2a7a9081275d6eda140d9e375f6772b5c354e7fe931c554c371ad8836c6e",
     "94e80d1a5c159ea38ba8913f7c5b9d9b5c89bf7c204f1e583bfac2ed7fc40ab9",
@@ -82,6 +84,9 @@ const KNOWN_PI_PLUGIN_HASHES: &[&str] = &[
     "def594058835ce23d82abd6872a8359144a4486ed0905ff12e59fedb2260b472",
     "4539416fc4c9a84d60794252e0ffd3b29408970e5ecbd79f45b247e9a58a17a0",
     "711c4fb35d8b1abf98cfd439c721e82564eb67a2969c5ebfdec007b1eb373bb2",
+    "dce7a5ceac8836a6830a19d7562a13d29e07e751cb71b24bb8c22fb3dd926fa4",
+    "cb9979fb2082cd3107be675aca87e95d9f3920080b85b7fab75247b91c338a44",
+    "6b4405419c4e60ad44d7bd296b179d32d759cfc824ddf8eeac45b4e3a03824d5",
 ];
 
 /// Resolve Pi config directory, honouring `PI_CODING_AGENT_DIR` override.
@@ -1240,6 +1245,17 @@ mod tests {
 
         let modified = format!("{}\n// user modification\n", PI_PLUGIN);
         assert!(!is_known_stock_pi_plugin(&modified));
+    }
+
+    /// Upstream's stock extension straight before its `rewrite --` fix
+    /// (rtk-ai/rtk 9748ac0d) is a stock copy a Pi user may hold: it must be
+    /// recognised so the installer upgrades it.
+    #[test]
+    fn test_upstream_pre_double_dash_pi_plugin_is_known() {
+        assert!(
+            KNOWN_PI_PLUGIN_HASHES
+                .contains(&"a9bd68b0884ac83653f36eb59afc8b7bc9461c93e2746e7dc10f50f53570e7b9")
+        );
     }
 
     #[test]
