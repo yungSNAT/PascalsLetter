@@ -365,10 +365,9 @@ fn repo_readme(card_md: &str, full: &str, headline: Option<&str>) -> String {
         "\n## Install\n\n```\nrtk pipeline add github:{full}\n```\n\n\
          rtk shows this pipeline's rules and asks before anything installs, and pins the \
          install to a commit. A pipeline can rewrite the commands your agent runs, filter \
-         and replace what it reads, and send content to any upstream it declares — review \
-         the rules and install only what you trust. RTK does not review or endorse shared \
-         pipelines; the author is responsible for this repo, and you are responsible for \
-         what you install.\n"
+         and replace what it reads, and send content to any upstream it declares. Review \
+         the rules and install only what you trust. The author is responsible for this \
+         repo, and you are responsible for what you install.\n"
     ));
     out.push_str(body);
     out
@@ -1135,7 +1134,8 @@ mod tests {
         assert!(readme.starts_with("# rtk pipeline · demo\n"));
         assert!(readme.contains("rtk pipeline add github:alice/rtk-pipeline-demo"));
         assert!(readme.contains("self-reported"));
-        assert!(readme.contains("does not review or endorse"));
+        assert!(readme.contains("Review the rules and install only what you trust."));
+        assert!(readme.contains("you are responsible for what you install."));
         assert!(readme.contains("## What it does"));
     }
 
