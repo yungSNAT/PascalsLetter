@@ -436,13 +436,13 @@ fn dotnet_test_solution_root_reads_reported_trx_paths_and_retains_files() {
     let fallback_trx = dir.path().join("TestResults/fallback.trx");
     let first_contents = r#"<?xml version="1.0" encoding="utf-8"?>
 <TestRun>
-  <Times start="2026-10-20T12:00:00.0000000+00:00" finish="2026-10-20T12:00:00.1000000+00:00" />
+  <Times start="TRX_RUN_TIME" finish="TRX_RUN_TIME" />
   <ResultSummary><Counters total="1" executed="1" passed="0" failed="1" /></ResultSummary>
   <Results><UnitTestResult testName="Tests.UnitTest1.FailsOnDemand" outcome="Failed"><Output><ErrorInfo><Message>asked to fail one</Message><StackTrace>at Tests.UnitTest1.FailsOnDemand()</StackTrace></ErrorInfo></Output></UnitTestResult></Results>
 </TestRun>"#;
     let second_contents = r#"<?xml version="1.0" encoding="utf-8"?>
 <TestRun>
-  <Times start="2026-10-20T12:00:00.0000000+00:00" finish="2026-10-20T12:00:00.1000000+00:00" />
+  <Times start="TRX_RUN_TIME" finish="TRX_RUN_TIME" />
   <ResultSummary><Counters total="1" executed="1" passed="0" failed="1" /></ResultSummary>
   <Results><UnitTestResult testName="Tests2.UnitTest1.FailsOnDemand" outcome="Failed"><Output><ErrorInfo><Message>asked to fail two</Message><StackTrace>at Tests2.UnitTest1.FailsOnDemand()</StackTrace></ErrorInfo></Output></UnitTestResult></Results>
 </TestRun>"#;
@@ -450,10 +450,8 @@ fn dotnet_test_solution_root_reads_reported_trx_paths_and_retains_files() {
     let path_with_stub = install_dotnet_stub(
         dir.path(),
         &format!(
-            // RTK skips a report whose mtime is older than the time it took before spawning
-            // dotnet, and a file's mtime can trail that clock by a scheduler tick on Linux. A
-            // real test run writes its reports long after; the stub waits to do the same.
-            "sleep 0.1\nmkdir -p {} {} {}\nprintf '%s' {} > {}\nprintf '%s' {} > {}\nprintf '%s' {} > {}\nprintf '%s\\n' 'Failed!' 'Total tests: 2' 'Results File: {}' 'Results File: {}' 'Results File: {}' 'Results File: {}'\nprintf '%s\\n' '[xUnit.net 00:00:00.01] Tests.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail one' '[xUnit.net 00:00:00.01] Tests2.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail two' >&2\nexit 1",
+            // Record a timestamp in the logger process, after the wrapper starts it.
+            "now=$(date -u '+%Y-%m-%dT%H:%M:%S.999999999Z')\nmkdir -p {} {} {}\nprintf '%s' {} | sed \"s/TRX_RUN_TIME/$now/g\" > {}\nprintf '%s' {} | sed \"s/TRX_RUN_TIME/$now/g\" > {}\nprintf '%s' {} > {}\nprintf '%s\\n' 'Failed!' 'Total tests: 2' 'Results File: {}' 'Results File: {}' 'Results File: {}' 'Results File: {}'\nprintf '%s\\n' '[xUnit.net 00:00:00.01] Tests.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail one' '[xUnit.net 00:00:00.01] Tests2.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail two' >&2\nexit 1",
             shell_quote(
                 &first_trx
                     .parent()
