@@ -286,8 +286,8 @@ fn breakdown_report(
     );
     report.push_str(match saved {
         Some(_) => {
-            "\n  Saved is RTK's own record of what it cut, estimated the same way, for the \
-             same days, from every project and agent that ran RTK, so it need not come \
+            "\n  Saved is RTK's own record of what it cut, estimated the same way, for \
+             commands run in the last 30 days, from every project and agent that ran RTK, so it need not come \
              from these sessions."
         }
         None => "\n  Saved is blank: RTK's tracking database could not be read.",
