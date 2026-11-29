@@ -312,16 +312,17 @@ fn filter_migrate_status(output: &str) -> String {
     // On exit 0 Prisma 7.10.1 prints the number of migration folders and
     // `Database schema is up to date!`, also when the database holds migrations the
     // folder lacks, so only Prisma's own words are repeated. Its only other exit-0
-    // return is empty; anything else passes through.
-    if !output.contains("Database schema is up to date!") {
-        return output.trim().to_string();
-    }
+    // return is empty; anything else, or a count line it cannot read, passes through.
     let found = output
         .lines()
         .find(|line| line.contains("found in prisma/migrations"))
-        .and_then(extract_number)
-        .unwrap_or(0);
-    format!("Migrations: {found} found, up to date")
+        .and_then(|line| extract_number(line).or(line.contains("No migration found").then_some(0)));
+    match found {
+        Some(found) if output.contains("Database schema is up to date!") => {
+            format!("Migrations: {found} found, up to date")
+        }
+        _ => output.trim().to_string(),
+    }
 }
 
 /// Filter migrate deploy output
