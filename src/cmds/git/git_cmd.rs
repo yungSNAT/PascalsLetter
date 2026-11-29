@@ -3866,6 +3866,13 @@ fn run_pull(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32>
     Ok(0)
 }
 
+/// git takes any unambiguous prefix of a long option (`--form` for `--format`), so a long
+/// option names one of `names` when it is a prefix of 2 or more characters of one of them. A
+/// prefix git finds ambiguous makes git fail, and rtk reports that failure as it is.
+fn names_long_option(name: &str, names: &[&str]) -> bool {
+    name.len() >= 2 && names.iter().any(|n| n.starts_with(name))
+}
+
 fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
     // -c/-C/-m/-M/-d/-D are followed by positional branch names, not a "flag value" in the
     // attached/separate-value sense, so they're excluded here. -u IS a genuine value-taking flag
@@ -3873,16 +3880,18 @@ fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
     // included alongside its long form, or `git branch -u origin/main` leaves "origin/main" as
     // an unlinked Positional token instead of -u's linked value.
     match kind {
-        TokenKind::Long => matches!(
+        TokenKind::Long => names_long_option(
             name,
-            "contains"
-                | "format"
-                | "merged"
-                | "no-contains"
-                | "no-merged"
-                | "points-at"
-                | "set-upstream-to"
-                | "sort"
+            &[
+                "contains",
+                "format",
+                "merged",
+                "no-contains",
+                "no-merged",
+                "points-at",
+                "set-upstream-to",
+                "sort",
+            ],
         )
         .then(ValueSpec::value),
         TokenKind::Short => (name == "u").then(ValueSpec::value),
@@ -3918,27 +3927,29 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     // Detect list-mode flags
     let has_list_flag = tokens.iter().any(|t| match t.kind {
         TokenKind::Short => matches!(t.text, "a" | "l" | "r"),
-        TokenKind::Long => matches!(
+        TokenKind::Long => names_long_option(
             t.text,
-            "all"
-                | "contains"
-                | "format"
-                | "list"
-                | "merged"
-                | "no-contains"
-                | "no-merged"
-                | "points-at"
-                | "remotes"
-                | "sort"
+            &[
+                "all",
+                "contains",
+                "format",
+                "list",
+                "merged",
+                "no-contains",
+                "no-merged",
+                "points-at",
+                "remotes",
+                "sort",
+            ],
         ),
         _ => false,
     });
 
     // Output whose shape the user chose (`--format`, `--sort`, `--column`) is printed as git
     // prints it: re-indenting or reordering it would break a script reading it.
-    let keeps_git_layout = tokens
-        .iter()
-        .any(|t| t.kind == TokenKind::Long && matches!(t.text, "column" | "format" | "sort"));
+    let keeps_git_layout = tokens.iter().any(|t| {
+        t.kind == TokenKind::Long && names_long_option(t.text, &["column", "format", "sort"])
+    });
 
     // Detect positional arguments (not flags) — indicates branch creation. A value consumed by
     // a preceding flag (e.g. -u/--set-upstream-to's upstream ref) is that flag's value, not an
