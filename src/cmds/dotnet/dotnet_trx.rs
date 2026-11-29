@@ -1253,6 +1253,36 @@ mod tests {
         assert!(run.parse_file(&alternate).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_keeps_the_stable_inner_link_when_an_outer_link_moves() {
+        let root = crate::core::test_isolation::tempdir();
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let storage = root.path().join("storage");
+        let checkout = root.path().join("checkout");
+        let results = original.join("results");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir_all(replacement.join("results")).unwrap();
+        fs::create_dir(&storage).unwrap();
+        std::os::unix::fs::symlink(&original, &checkout).unwrap();
+        std::os::unix::fs::symlink(&storage, &results).unwrap();
+        let configured = checkout.join("results");
+        let run = TrxRun::start([configured.as_path(), results.as_path()]);
+
+        fs::remove_file(&checkout).unwrap();
+        std::os::unix::fs::symlink(&replacement, &checkout).unwrap();
+        let current = results.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+
+        let redirected = configured.join("current.trx");
+        fs::write(&redirected, UNTIMED_TRX).unwrap();
+        set_mtime(&redirected, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&redirected).is_none());
+    }
+
     #[test]
     fn trx_snapshot_records_a_configured_directory_once() {
         let directory = crate::core::test_isolation::tempdir();
