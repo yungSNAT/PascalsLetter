@@ -71,6 +71,24 @@ fn kubectl_pods_counts_a_crash_looping_running_pod_as_an_issue() {
 }
 
 #[test]
+fn kubectl_pods_counts_a_running_pod_whose_container_just_crashed_as_an_issue() {
+    // Between the crash and the back-off kubectl's table shows Error for this pod.
+    let json = serde_json::json!({"items": [{
+        "metadata": {"namespace": "ns", "name": "web"},
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                {"restartCount": 3, "state": {"terminated": {"reason": "Error", "exitCode": 1}}}
+            ]
+        }
+    }]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "1 pods: 1 [x], 3 restarts\n[warn] Issues:\n  ns/web Error\n"
+    );
+}
+
+#[test]
 fn kubectl_pods_counts_a_pod_without_a_known_phase_as_unknown() {
     let json = serde_json::json!({"items": [
         {"status": {"phase": "Unknown"}},
