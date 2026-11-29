@@ -1110,6 +1110,8 @@ mod tests {
             program("cd x && python3 - <<'EOF'\nprint(1 + \\\n2)\nEOF"),
             "python3"
         );
+        // A blank line between parts is no part on either side.
+        assert_eq!(program("cd app &&\n\ncat a"), "read");
     }
 
     #[test]
