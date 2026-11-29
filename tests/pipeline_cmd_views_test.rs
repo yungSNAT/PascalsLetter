@@ -1223,6 +1223,7 @@ fn publish_rechecks_selected_repository_visibility_before_writing() {
         (b"2", "private", "internal", "internal", "verify\n"),
         (b"2", "private", "unknown", "private", "verify\n"),
         (b"2", "private", "empty", "private", "verify\n"),
+        (b"2", "private", "no-status", "private", "verify\n"),
         (b"2", "private", "private", "public", "verify\nverify\n"),
         (b"2", "private", "private", "unknown", "verify\nverify\n"),
         (
@@ -1267,6 +1268,13 @@ fn publish_rechecks_selected_repository_visibility_before_writing() {
             "public",
             "verify\ncreate\nverify\n",
         ),
+        (
+            b"2",
+            "private",
+            "missing",
+            "missing",
+            "verify\ncreate\nverify\n",
+        ),
         (b"1", "public", "private", "private", "verify\n"),
         (b"1", "public", "public", "private", "verify\nverify\n"),
         (
@@ -1274,6 +1282,13 @@ fn publish_rechecks_selected_repository_visibility_before_writing() {
             "public",
             "public",
             "public",
+            "verify\nverify\nedit\nverify\ntopic\nverify\npipeline\nverify\nreadme\n",
+        ),
+        (
+            b"1",
+            "public",
+            "public",
+            "public-topic-error",
             "verify\nverify\nedit\nverify\ntopic\nverify\npipeline\nverify\nreadme\n",
         ),
         (
@@ -1302,6 +1317,7 @@ case "$*" in
         public-after-edit) if [ -f did-edit ]; then visibility=public; else visibility=private; fi ;;
         public-after-pipeline) if [ -f did-pipeline ]; then visibility=public; else visibility=private; fi ;;
         private-after-edit) if [ -f did-edit ]; then visibility=private; else visibility=public; fi ;;
+        public-topic-error) visibility=public ;;
         *) visibility=$CONFIRMED_VISIBILITY ;;
       esac
     else
@@ -1312,13 +1328,16 @@ case "$*" in
       missing) printf 'HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n\r\n{}\n'; exit 1 ;;
       unknown) printf 'HTTP/2.0 503 Service Unavailable\n\r\n'; exit 1 ;;
       empty) printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n' ;;
+      no-status) exit 1 ;;
       *) printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n%s\n' "$visibility" ;;
     esac ;;
   'api repos/fixture-owner/rtk-pipeline-tidy/contents/'*) printf '%s\n' fixture-sha ;;
   "repo create rtk-pipeline-tidy --$SELECTED_VISIBILITY") printf '%s\n' create >> actions ;;
   "repo create rtk-pipeline-tidy --$SELECTED_VISIBILITY --description "*) printf '%s\n' create-with-description >> actions ;;
   'repo edit fixture-owner/rtk-pipeline-tidy --description '*) printf '%s\n' edit >> actions; : > did-edit ;;
-  'repo edit fixture-owner/rtk-pipeline-tidy --add-topic rtk-pipeline') printf '%s\n' topic >> actions ;;
+  'repo edit fixture-owner/rtk-pipeline-tidy --add-topic rtk-pipeline')
+    printf '%s\n' topic >> actions
+    [ "$CONFIRMED_VISIBILITY" != public-topic-error ] ;;
   'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/pipeline.toml '*) printf '%s\n' pipeline >> actions; : > did-pipeline ;;
   'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/README.md '*) printf '%s\n' readme >> actions ;;
   *) exit 1 ;;
@@ -1361,6 +1380,15 @@ esac
             assert!(run.stderr.contains(&format!(
                 "Cannot verify that fixture-owner/rtk-pipeline-tidy is {visibility}"
             )));
+        }
+        let diagnostic = match (initial, confirmed) {
+            ("no-status", _) => Some("The visibility lookup returned no HTTP status."),
+            ("missing", "missing") => Some("The repository was not found."),
+            (_, "public-topic-error") => Some("could not add the rtk-pipeline topic"),
+            _ => None,
+        };
+        if let Some(diagnostic) = diagnostic {
+            assert!(run.stderr.contains(diagnostic), "{}", run.stderr);
         }
     }
 }
