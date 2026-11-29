@@ -1215,18 +1215,53 @@ fn repository_publishing_requires_explicit_consent_for_flagged_source() {
 }
 
 #[test]
-fn private_publish_rechecks_repository_visibility_before_writing() {
+fn publish_rechecks_selected_repository_visibility_before_writing() {
     use std::os::unix::fs::PermissionsExt;
 
-    for (initial, confirmed, writes) in [
-        ("public", "public", None),
-        ("internal", "internal", None),
-        ("unknown", "private", None),
-        ("private", "public", None),
-        ("private", "unknown", None),
-        ("private", "private", Some("edit\npipeline\nreadme\n")),
-        ("missing", "private", Some("create\npipeline\nreadme\n")),
-        ("missing", "public", Some("create\n")),
+    for (key, visibility, initial, confirmed, actions) in [
+        (b"2", "private", "public", "public", "verify\n"),
+        (b"2", "private", "internal", "internal", "verify\n"),
+        (b"2", "private", "unknown", "private", "verify\n"),
+        (b"2", "private", "empty", "private", "verify\n"),
+        (b"2", "private", "private", "public", "verify\nverify\n"),
+        (b"2", "private", "private", "unknown", "verify\nverify\n"),
+        (
+            b"2",
+            "private",
+            "private",
+            "private",
+            "verify\nverify\nedit\npipeline\nreadme\n",
+        ),
+        (
+            b"2",
+            "private",
+            "missing",
+            "private",
+            "verify\ncreate\nverify\nedit\npipeline\nreadme\n",
+        ),
+        (
+            b"2",
+            "private",
+            "missing",
+            "public",
+            "verify\ncreate\nverify\n",
+        ),
+        (b"1", "public", "private", "private", "verify\n"),
+        (b"1", "public", "public", "private", "verify\nverify\n"),
+        (
+            b"1",
+            "public",
+            "public",
+            "public",
+            "verify\nverify\nedit\ntopic\npipeline\nreadme\n",
+        ),
+        (
+            b"1",
+            "public",
+            "missing",
+            "public",
+            "verify\ncreate\nverify\nedit\ntopic\npipeline\nreadme\n",
+        ),
     ] {
         let home = Home::with_pipeline("[pipeline]\nname = \"tidy\"\nextends = \"rtk:default\"\n");
         let stub = home.write(
@@ -1235,8 +1270,12 @@ fn private_publish_rechecks_repository_visibility_before_writing() {
 case "$*" in
   '--version') exit 0 ;;
   'api user --jq .login') printf '%s\n' fixture-owner ;;
-  'api repos/fixture-owner/rtk-pipeline-tidy --jq .name') printf '%s\n' rtk-pipeline-tidy ;;
+  'api repos/fixture-owner/rtk-pipeline-tidy --jq .name')
+    printf '%s\n' name-only >> actions
+    [ "$INITIAL_VISIBILITY" != missing ] || exit 1
+    printf '%s\n' rtk-pipeline-tidy ;;
   'api repos/fixture-owner/rtk-pipeline-tidy --include --jq .visibility')
+    printf '%s\n' verify >> actions
     if [ -f checked ]; then
       visibility=$CONFIRMED_VISIBILITY
     else
@@ -1246,13 +1285,16 @@ case "$*" in
     case "$visibility" in
       missing) printf 'HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n\r\n{}\n'; exit 1 ;;
       unknown) printf 'HTTP/2.0 503 Service Unavailable\n\r\n'; exit 1 ;;
+      empty) printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n' ;;
       *) printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n%s\n' "$visibility" ;;
     esac ;;
   'api repos/fixture-owner/rtk-pipeline-tidy/contents/'*) printf '%s\n' fixture-sha ;;
-  'repo create rtk-pipeline-tidy --private --description '*) printf '%s\n' create >> writes ;;
-  'repo edit fixture-owner/rtk-pipeline-tidy --description '*) printf '%s\n' edit >> writes ;;
-  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/pipeline.toml '*) printf '%s\n' pipeline >> writes ;;
-  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/README.md '*) printf '%s\n' readme >> writes ;;
+  "repo create rtk-pipeline-tidy --$SELECTED_VISIBILITY") printf '%s\n' create >> actions ;;
+  "repo create rtk-pipeline-tidy --$SELECTED_VISIBILITY --description "*) printf '%s\n' create-with-description >> actions ;;
+  'repo edit fixture-owner/rtk-pipeline-tidy --description '*) printf '%s\n' edit >> actions ;;
+  'repo edit fixture-owner/rtk-pipeline-tidy --add-topic rtk-pipeline') printf '%s\n' topic >> actions ;;
+  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/pipeline.toml '*) printf '%s\n' pipeline >> actions ;;
+  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/README.md '*) printf '%s\n' readme >> actions ;;
   *) exit 1 ;;
 esac
 "#,
@@ -1261,39 +1303,39 @@ esac
         let mut command = home.command(&["pipeline", "share", "publish"]);
         command
             .env("PATH", stub.parent().expect("stub bin"))
+            .env("SELECTED_VISIBILITY", visibility)
             .env("INITIAL_VISIBILITY", initial)
             .env("CONFIRMED_VISIBILITY", confirmed);
         let confirmation = if initial == "missing" {
-            "Create private repo fixture-owner/rtk-pipeline-tidy?"
+            format!("Create {visibility} repo fixture-owner/rtk-pipeline-tidy?")
         } else {
-            "Update repo fixture-owner/rtk-pipeline-tidy? [y/N]"
+            "Update repo fixture-owner/rtk-pipeline-tidy? [y/N]".to_owned()
         };
         let run = common::tty::run_answering(
             command,
             b"",
             &[
-                ("no discovery", b"2"),
+                ("no discovery", key),
                 ("continue? [y/N]", b"y\n"),
-                (confirmation, b"y\n"),
+                (&confirmation, b"y\n"),
             ],
         );
+        let expected_success =
+            confirmed == visibility && (initial == visibility || initial == "missing");
         assert_eq!(
-            run.success,
-            confirmed == "private" && matches!(initial, "private" | "missing"),
-            "{initial} -> {confirmed}\n{}\n{}",
-            run.screen,
-            run.stderr
+            run.success, expected_success,
+            "{visibility} {initial} -> {confirmed}\n{}\n{}",
+            run.screen, run.stderr
         );
         assert_eq!(
-            home.read("project/writes").as_deref(),
-            writes,
-            "{initial} -> {confirmed}"
+            home.read("project/actions").as_deref(),
+            Some(actions),
+            "{visibility} {initial} -> {confirmed}"
         );
         if !run.success {
-            assert!(
-                run.stderr
-                    .contains("Cannot verify that fixture-owner/rtk-pipeline-tidy is private")
-            );
+            assert!(run.stderr.contains(&format!(
+                "Cannot verify that fixture-owner/rtk-pipeline-tidy is {visibility}"
+            )));
         }
     }
 }
