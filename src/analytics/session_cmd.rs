@@ -1095,6 +1095,22 @@ mod tests {
         assert_eq!(program("cd x &\\\n& cat a"), "read");
         // Inside single quotes a `\<NL>` is no continuation: one part, as typed.
         assert_eq!(program("echo 'x \\\n&& cat a'"), "echo");
+        // A command the hook leaves is split with its continuations collapsed
+        // too, as bash joins the lines: no program is named after a line break.
+        assert_eq!(program("cd \"$(pwd)\" && \\\n  cargo test"), "cargo");
+        assert_eq!(program("cd app && \\\ncargo test > out.txt"), "cargo");
+        // Bash runs make with X set; a leading assignment is not the program.
+        assert_eq!(program("X=$(pwd) \\\nmake"), "make");
+        // A heredoc's own command comes before its body, so a continuation in
+        // the body cannot change the name.
+        assert_eq!(
+            program("cat notes.txt && python3 - <<'EOF'\nx = 1 + \\\n2\nEOF"),
+            "cat"
+        );
+        assert_eq!(
+            program("cd x && python3 - <<'EOF'\nprint(1 + \\\n2)\nEOF"),
+            "python3"
+        );
     }
 
     #[test]
