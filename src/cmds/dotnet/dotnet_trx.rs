@@ -921,6 +921,15 @@ mod tests {
                 .is_none()
         );
 
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(stable.join("nested"), &alias).unwrap();
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+        assert!(run.parse_file(&alias.join("current.trx")).is_none());
+        assert!(
+            run.parse_file(&alternate.join("nested/current.trx"))
+                .is_none()
+        );
+
         set_mtime(&current, run.started_at - Duration::from_secs(2));
         assert!(run.parse_file(&current).is_none());
     }
@@ -940,6 +949,29 @@ mod tests {
         fs::write(&current, UNTIMED_TRX).unwrap();
         set_mtime(&current, run.started_at - Duration::from_secs(2));
         assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_keeps_the_baseline_for_paths_through_a_missing_parent_component() {
+        let root = crate::core::test_isolation::tempdir();
+        let target = crate::core::test_isolation::tempdir();
+        let alias = root.path().join("linked-root");
+        std::os::unix::fs::symlink(target.path(), &alias).unwrap();
+        let results = target.path().join("results");
+        fs::create_dir(&results).unwrap();
+        let stale = results.join("stale.trx");
+        fs::write(&stale, UNTIMED_TRX).unwrap();
+        let configured = alias.join("missing/../results");
+        let run = TrxRun::start([configured.as_path()]);
+
+        fs::create_dir(alias.join("missing")).unwrap();
+        let current = configured.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+        set_mtime(&stale, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&configured.join("stale.trx")).is_none());
     }
 
     #[test]
