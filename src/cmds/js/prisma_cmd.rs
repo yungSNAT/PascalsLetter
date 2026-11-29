@@ -483,6 +483,24 @@ import { PrismaClient } from '@prisma/client'
     }
 
     #[test]
+    fn test_filter_migrate_status_counts_an_up_to_date_history_as_applied() {
+        // `prisma migrate status` exits 0 only in this case, and names how many migrations
+        // there are rather than listing them (Prisma 7.10.1, MigrateStatus.ts).
+        let output =
+            "\n3 migrations found in prisma/migrations\n\nDatabase schema is up to date!\n";
+        assert_eq!(
+            filter_migrate_status(output),
+            "Migrations: 3 applied, 0 pending"
+        );
+        let output =
+            "\nNo migration found in prisma/migrations\n\nDatabase schema is up to date!\n";
+        assert_eq!(
+            filter_migrate_status(output),
+            "Migrations: 0 applied, 0 pending"
+        );
+    }
+
+    #[test]
     fn test_filter_migrate_dev() {
         let output = r#"
 Applying migration 20260128_add_sessions
