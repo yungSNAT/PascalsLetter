@@ -196,7 +196,9 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
             ParseState::Summary => {
                 // FAILED test lines
                 if trimmed.starts_with("FAILED") || trimmed.starts_with("ERROR") {
-                    failures.push(trimmed.to_string());
+                    if !has_block_for(&failures, trimmed) {
+                        failures.push(trimmed.to_string());
+                    }
                 } else if trimmed.starts_with("XFAIL") || trimmed.starts_with("XPASS") {
                     xfail_lines.push(trimmed.to_string());
                 }
@@ -415,6 +417,31 @@ fn is_block_header(line: &str) -> bool {
         .strip_prefix(' ')
         .and_then(|rest| rest.trim_end_matches('_').strip_suffix(' '))
         .is_some_and(|title| title.chars().any(|c| c != '_' && !c.is_whitespace()))
+}
+
+/// Whether a short-summary line (`FAILED a.py::Cls::test - msg`) names a test whose
+/// FAILURES or ERRORS block is already kept: `-ra` and `-rfE` print both.
+fn has_block_for(failures: &[String], summary: &str) -> bool {
+    let (outcome, rest) = summary.split_once(' ').unwrap_or((summary, ""));
+    let node = rest.split(" - ").next().unwrap_or(rest);
+    // A block header names the test as `Cls.test[id]`, without its file.
+    let name = node
+        .split_once("::")
+        .map_or_else(|| node.to_string(), |(_, test)| test.replace("::", "."));
+    failures
+        .iter()
+        .filter_map(|failure| failure.lines().next())
+        .filter(|header| is_block_header(header))
+        .map(|header| header.trim_matches('_').trim())
+        .any(|title| match outcome {
+            "FAILED" => title == name,
+            _ => {
+                ["ERROR at setup of ", "ERROR at teardown of "]
+                    .iter()
+                    .any(|prefix| title.strip_prefix(prefix) == Some(name.as_str()))
+                    || title.strip_prefix("ERROR collecting ") == Some(node)
+            }
+        })
 }
 
 fn frame_file(line: &str) -> Option<&str> {
@@ -1675,6 +1702,51 @@ ERROR test_e.py::test_e - RuntimeError: fixture
 
         let c = parse_summary_line("=== 1 failed, 3 passed, 2 errors in 0.05s ===");
         assert_eq!((c.passed, c.failed, c.errors), (3, 1, 2));
+    }
+
+    // `rtk pytest -ra` (or `-rfE`) keeps pytest's FAILED and ERROR summary lines,
+    // which repeat every test that already has a FAILURES or ERRORS block.
+    #[test]
+    fn test_filter_pytest_report_all_lists_each_failure_once() {
+        let output = r#"..FEF                                                                    [100%]
+==================================== ERRORS ====================================
+__________________________ ERROR at setup of test_db ___________________________
+test_ra.py:5: in db
+    raise ConnectionError("db down")
+E   ConnectionError: db down
+=================================== FAILURES ===================================
+__________________________________ test_bad ____________________________________
+test_ra.py:9: in test_bad
+    assert 1 == 2
+E   assert 1 == 2
+__________________________ TestCart.test_total[2] ______________________________
+test_ra.py:14: in test_total
+    assert 3 == 2
+E   assert 3 == 2
+=========================== short test summary info ============================
+FAILED test_ra.py::test_bad - assert 1 == 2
+FAILED test_ra.py::TestCart::test_total[2] - assert 3 == 2
+FAILED test_ra.py::test_gone - KeyError: 'k'
+ERROR test_ra.py::test_db - ConnectionError: db down
+3 failed, 2 passed, 1 error in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 3, "got: {result}");
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(result.contains("[FAIL] test_bad"), "got: {result}");
+        assert!(
+            result.contains("[FAIL] TestCart.test_total[2]"),
+            "got: {result}"
+        );
+        // A summary line with no block of its own is still the only record.
+        assert!(
+            result.contains("[FAIL] test_ra.py::test_gone"),
+            "got: {result}"
+        );
+        assert!(
+            result.contains("[ERROR] at setup of test_db"),
+            "got: {result}"
+        );
     }
 }
 
