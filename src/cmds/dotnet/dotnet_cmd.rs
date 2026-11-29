@@ -572,7 +572,7 @@ fn parse_reported_trx_files(
     run: &dotnet_trx::TrxRun,
 ) -> Option<binlog::TestSummary> {
     let mut merged = None;
-    for parsed in paths.iter().filter_map(|path| run.parse_file(path)) {
+    for parsed in run.reported_summaries(paths) {
         dotnet_trx::add_trx_summary(
             merged.get_or_insert_with(binlog::TestSummary::default),
             parsed,

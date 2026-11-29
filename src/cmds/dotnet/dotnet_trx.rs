@@ -114,6 +114,8 @@ pub(super) struct TrxRun {
 
 struct TrxDirectory {
     path: PathBuf,
+    resolved: bool,
+    configured_paths: Vec<PathBuf>,
     reports: Option<HashMap<PathBuf, Option<[u8; 32]>>>,
 }
 
@@ -127,12 +129,21 @@ impl TrxRun {
     pub(super) fn start<'a>(directories: impl IntoIterator<Item = &'a Path>) -> Self {
         let mut previous: Vec<TrxDirectory> = Vec::new();
         for dir in directories {
-            let path = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            if previous.iter().any(|record| record.path == path) {
+            let configured = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let canonical = fs::canonicalize(&configured).ok();
+            let resolved = canonical.is_some();
+            let path = canonical.unwrap_or_else(|| configured.clone());
+            if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
+                record.configured_paths.push(configured);
                 continue;
             }
             let reports = snapshot(&path);
-            previous.push(TrxDirectory { path, reports });
+            previous.push(TrxDirectory {
+                path,
+                resolved,
+                configured_paths: vec![configured],
+                reports,
+            });
         }
         Self {
             started_at: SystemTime::now(),
@@ -153,8 +164,11 @@ impl TrxRun {
             return Some(false);
         };
         let parent = canonical.parent()?;
-        let reported_parent = path
+        let reported_dir = path
             .parent()
+            .map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let reported_parent = reported_dir
+            .as_deref()
             .map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
         let reported_entry = reported_parent
             .as_deref()
@@ -162,10 +176,25 @@ impl TrxRun {
             .map(|(dir, name)| dir.join(name));
         let contains = |dir: &Path| dir == parent || reported_parent.as_deref() == Some(dir);
         let mut known = false;
+        let mut retargeted = false;
         let mut current: Option<[u8; 32]> = None;
         for directory in &self.previous {
+            if directory.resolved {
+                for configured in &directory.configured_paths {
+                    if fs::canonicalize(configured)
+                        .is_ok_and(|dir| dir != directory.path && contains(&dir))
+                    {
+                        if reported_dir.as_deref() == Some(configured.as_path()) {
+                            return Some(false);
+                        }
+                        // A stable snapshot may independently cover the resolved report.
+                        retargeted = true;
+                    }
+                }
+            }
             let owns_entry = contains(&directory.path)
-                || fs::canonicalize(&directory.path).is_ok_and(|dir| contains(&dir));
+                || (!directory.resolved
+                    && fs::canonicalize(&directory.path).is_ok_and(|dir| contains(&dir)));
             known |= owns_entry;
             let Some(reports) = &directory.reports else {
                 if owns_entry {
@@ -186,11 +215,19 @@ impl TrxRun {
                 known = true;
             }
         }
-        known.then_some(true)
+        known.then_some(true).or(retargeted.then_some(false))
     }
 
+    #[cfg(test)]
     pub(super) fn parse_file(&self, path: &Path) -> Option<TestSummary> {
         read_trx_report(path, Some(self)).map(|report| report.summary)
+    }
+
+    pub(super) fn reported_summaries(
+        &self,
+        paths: &[PathBuf],
+    ) -> impl Iterator<Item = TestSummary> {
+        distinct_reports(paths, Some(self)).map(|report| report.summary)
     }
 
     pub(super) fn latest_in_dir(&self, dir: &Path) -> Option<TestSummary> {
@@ -296,18 +333,24 @@ fn read_trx_report(path: &Path, run: Option<&TrxRun>) -> Option<TrxReport> {
     })
 }
 
+fn distinct_reports<P: AsRef<Path>>(
+    paths: impl IntoIterator<Item = P>,
+    run: Option<&TrxRun>,
+) -> impl Iterator<Item = TrxReport> {
+    let mut seen = HashSet::new();
+    paths.into_iter().filter_map(move |path| {
+        let path = path.as_ref();
+        let report = read_trx_report(path, run)?;
+        seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+            .then_some(report)
+    })
+}
+
 pub(super) fn parse_trx_files_in_dir(dir: &Path, run: Option<&TrxRun>) -> Option<TestSummary> {
     let mut merged = None;
     let mut min_start: Option<Timestamp> = None;
     let mut max_finish: Option<Timestamp> = None;
-    let mut seen = HashSet::new();
-    for path in trx_paths(dir)? {
-        let Some(report) = read_trx_report(&path, run) else {
-            continue;
-        };
-        if !seen.insert(fs::canonicalize(&path).unwrap_or(path)) {
-            continue;
-        }
+    for report in distinct_reports(trx_paths(dir)?, run) {
         if let Some((start, finish)) = report.bounds {
             min_start = Some(min_start.map_or(start, |prev| prev.min(start)));
             max_finish = Some(max_finish.map_or(finish, |prev| prev.max(finish)));
