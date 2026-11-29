@@ -120,8 +120,8 @@ struct TrxDirectory {
 
 struct TrxRoute {
     path: PathBuf,
-    // Keep the launch-time entry even if its parents resolve elsewhere later.
-    entry: PathBuf,
+    // Each name keeps one launch-time link entry, even if its target moves.
+    entries: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -142,21 +142,21 @@ impl TrxRun {
         for dir in directories {
             let configured = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
             let entry = directory_entry_location(&configured);
-            let route = TrxRoute {
-                path: configured,
-                entry,
-            };
-            let canonical = fs::canonicalize(&route.path).ok();
+            let canonical = fs::canonicalize(&configured).ok();
             let expected = if canonical.is_none() {
-                expected_directory_location(&route.entry)
+                expected_directory_location(&entry)
             } else {
                 None
             };
             let path = canonical
                 .as_ref()
                 .or(expected.as_ref())
-                .unwrap_or(&route.entry)
+                .unwrap_or(&entry)
                 .clone();
+            let route = TrxRoute {
+                entries: configured_route_entries(&configured, entry),
+                path: configured,
+            };
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
                 record.configured_paths.push(route);
                 continue;
@@ -202,12 +202,17 @@ impl TrxRun {
         let reported_dir = path
             .parent()
             .map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
-        let reported_locations: HashSet<_> = reported_dir
-            .as_deref()
-            .into_iter()
-            .flat_map(Path::ancestors)
-            .map(directory_entry_location)
-            .collect();
+        let mut reported_locations = HashSet::new();
+        let mut reported_routes = Vec::new();
+        if let Some(dir) = reported_dir.as_deref() {
+            for ancestor in dir.ancestors() {
+                let entry = directory_entry_location(ancestor);
+                if let Ok(suffix) = dir.strip_prefix(ancestor) {
+                    reported_routes.push(entry.join(suffix));
+                }
+                reported_locations.insert(entry);
+            }
+        }
         let reported_parent = reported_dir
             .as_deref()
             .map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
@@ -241,15 +246,19 @@ impl TrxRun {
                 let direct = reported_dir
                     .as_deref()
                     .is_some_and(|dir| dir.starts_with(&configured.path))
-                    || reported_locations.contains(&configured.entry);
+                    || reported_routes.iter().any(|name| {
+                        configured
+                            .entries
+                            .iter()
+                            .any(|entry| name.starts_with(entry))
+                    });
                 if resolved == directory.path {
                     if under(&resolved) && (direct || reported_locations.contains(&resolved)) {
                         stable_routes.push(resolved);
                     }
+                } else if direct {
+                    return Some(false);
                 } else if under(&resolved) {
-                    if direct {
-                        return Some(false);
-                    }
                     retargeted.push(resolved);
                 }
             }
@@ -347,6 +356,25 @@ fn directory_entry_location(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+fn configured_route_entries(path: &Path, fallback: PathBuf) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    for ancestor in path.ancestors().filter(|part| part.file_name().is_some()) {
+        let Ok(resolved) = fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let entry = directory_entry_location(ancestor);
+        if resolved != entry
+            && let Ok(suffix) = path.strip_prefix(ancestor)
+        {
+            entries.push(entry.join(suffix));
+        }
+    }
+    if entries.is_empty() {
+        entries.push(fallback);
+    }
+    entries
+}
+
 fn expected_directory_location(entry: &Path) -> Option<PathBuf> {
     // Model missing components as ordinary directories and follow existing
     // links before resolving any parent component.
@@ -360,15 +388,12 @@ fn expected_directory_location(entry: &Path) -> Option<PathBuf> {
         if !matches!(part, Component::Normal(_)) {
             continue;
         }
-        match fs::symlink_metadata(&expected) {
-            Ok(info) if info.is_dir() => {}
-            Ok(info) if info.is_symlink() => {
-                expected = fs::canonicalize(&expected).ok()?;
-                if !expected.is_dir() {
-                    return None;
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
+        match fs::canonicalize(&expected) {
+            Ok(directory) if directory.is_dir() => expected = directory,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && fs::symlink_metadata(&expected)
+                        .is_err_and(|entry| entry.kind() == ErrorKind::NotFound) => {}
             _ => return None,
         }
     }
