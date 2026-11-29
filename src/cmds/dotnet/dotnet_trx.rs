@@ -673,6 +673,40 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_rejects_a_retargeted_results_directory() {
+        let original = crate::core::test_isolation::tempdir();
+        let replacement = crate::core::test_isolation::tempdir();
+        let scratch = crate::core::test_isolation::tempdir();
+        let alias = scratch.path().join("TestResults");
+        let stale = replacement.path().join("stale.trx");
+        fs::write(&stale, UNTIMED_TRX).unwrap();
+        std::os::unix::fs::symlink(original.path(), &alias).unwrap();
+        let run = TrxRun::start([original.path(), alias.as_path()]);
+        let independently_known = TrxRun::start([alias.as_path(), replacement.path()]);
+        assert_eq!(run.previous.len(), 1);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(replacement.path(), &alias).unwrap();
+        set_mtime(&stale, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&alias.join("stale.trx")).is_none());
+        assert!(run.parse_file(&stale).is_none());
+
+        let current = replacement.path().join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(
+            &current,
+            independently_known.started_at - Duration::from_secs(2),
+        );
+        assert!(
+            independently_known
+                .parse_file(&alias.join("current.trx"))
+                .is_none()
+        );
+        assert_eq!(independently_known.parse_file(&current).unwrap().passed, 1);
+    }
+
     #[test]
     fn trx_snapshot_records_a_configured_directory_once() {
         let directory = crate::core::test_isolation::tempdir();
