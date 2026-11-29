@@ -764,6 +764,58 @@ mod tests {
         assert_eq!(independently_known.parse_file(&current).unwrap().passed, 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_rejects_a_missing_directory_replaced_with_a_link() {
+        let root = crate::core::test_isolation::tempdir();
+        let target = crate::core::test_isolation::tempdir();
+        let alias = root.path().join("results");
+        let stale = target.path().join("stale.trx");
+        fs::write(&stale, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([alias.as_path()]);
+        set_mtime(&stale, run.started_at - Duration::from_secs(2));
+
+        std::os::unix::fs::symlink(target.path(), &alias).unwrap();
+        assert!(run.parse_file(&alias.join("stale.trx")).is_none());
+        assert!(run.parse_file(&stale).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_does_not_let_a_dangling_alias_veto_a_stable_directory() {
+        let root = crate::core::test_isolation::tempdir();
+        let stable = crate::core::test_isolation::tempdir();
+        let alias = root.path().join("results");
+        std::os::unix::fs::symlink(root.path().join("missing"), &alias).unwrap();
+        let run = TrxRun::start([alias.as_path(), stable.path()]);
+
+        let current = stable.path().join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(stable.path(), &alias).unwrap();
+
+        assert!(run.parse_file(&alias.join("current.trx")).is_none());
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_accepts_a_new_directory_below_an_unchanged_alias() {
+        let root = crate::core::test_isolation::tempdir();
+        let target = crate::core::test_isolation::tempdir();
+        let alias = root.path().join("linked-root");
+        std::os::unix::fs::symlink(target.path(), &alias).unwrap();
+        let configured = alias.join("nested/results");
+        let run = TrxRun::start([configured.as_path()]);
+
+        fs::create_dir_all(&configured).unwrap();
+        let current = configured.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+    }
+
     #[test]
     fn trx_snapshot_records_a_configured_directory_once() {
         let directory = crate::core::test_isolation::tempdir();
