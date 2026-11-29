@@ -120,8 +120,13 @@ struct TrxDirectory {
 
 struct TrxRoute {
     path: PathBuf,
-    // Each name keeps one launch-time link entry, even if its target moves.
-    entries: Vec<PathBuf>,
+    entries: Vec<TrxRouteEntry>,
+}
+
+struct TrxRouteEntry {
+    name: PathBuf,
+    anchor: PathBuf,
+    starting_target: PathBuf,
 }
 
 #[derive(Default)]
@@ -154,7 +159,7 @@ impl TrxRun {
                 .unwrap_or(&entry)
                 .clone();
             let route = TrxRoute {
-                entries: configured_route_entries(&configured, entry),
+                entries: configured_route_entries(&configured, entry, &path),
                 path: configured,
             };
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
@@ -243,20 +248,29 @@ impl TrxRun {
                 let Ok(resolved) = fs::canonicalize(&configured.path) else {
                     continue;
                 };
-                let direct = reported_dir
+                let direct_path = reported_dir
                     .as_deref()
-                    .is_some_and(|dir| dir.starts_with(&configured.path))
-                    || reported_routes.iter().any(|name| {
-                        configured
-                            .entries
-                            .iter()
-                            .any(|entry| name.starts_with(entry))
-                    });
+                    .is_some_and(|dir| dir.starts_with(&configured.path));
+                let named = |entry: &TrxRouteEntry| {
+                    reported_routes
+                        .iter()
+                        .any(|name| name.starts_with(&entry.name))
+                };
                 if resolved == directory.path {
-                    if under(&resolved) && (direct || reported_locations.contains(&resolved)) {
+                    if under(&resolved)
+                        && (direct_path
+                            || configured.entries.iter().any(named)
+                            || reported_locations.contains(&resolved))
+                    {
                         stable_routes.push(resolved);
                     }
-                } else if direct {
+                } else if direct_path
+                    || configured.entries.iter().any(|entry| {
+                        named(entry)
+                            && fs::canonicalize(&entry.anchor)
+                                .is_ok_and(|now| now != entry.starting_target)
+                    })
+                {
                     return Some(false);
                 } else if under(&resolved) {
                     retargeted.push(resolved);
@@ -356,9 +370,19 @@ fn directory_entry_location(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn configured_route_entries(path: &Path, fallback: PathBuf) -> Vec<PathBuf> {
-    let mut entries = Vec::new();
-    for ancestor in path.ancestors().filter(|part| part.file_name().is_some()) {
+fn configured_route_entries(path: &Path, entry: PathBuf, expected: &Path) -> Vec<TrxRouteEntry> {
+    let mut entries = vec![TrxRouteEntry {
+        name: entry.clone(),
+        anchor: entry,
+        starting_target: expected.to_path_buf(),
+    }];
+    // Retain the name and target of each redirecting entry separately. A logger
+    // can use a stable inner link without passing through an outer link that moved.
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .filter(|part| part.file_name().is_some())
+    {
         let Ok(resolved) = fs::canonicalize(ancestor) else {
             continue;
         };
@@ -366,11 +390,12 @@ fn configured_route_entries(path: &Path, fallback: PathBuf) -> Vec<PathBuf> {
         if resolved != entry
             && let Ok(suffix) = path.strip_prefix(ancestor)
         {
-            entries.push(entry.join(suffix));
+            entries.push(TrxRouteEntry {
+                name: entry.join(suffix),
+                anchor: entry,
+                starting_target: resolved,
+            });
         }
-    }
-    if entries.is_empty() {
-        entries.push(fallback);
     }
     entries
 }
