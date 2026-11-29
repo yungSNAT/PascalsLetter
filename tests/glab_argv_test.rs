@@ -238,3 +238,67 @@ fn glab_repo_flag_is_injected_before_the_boundary() {
     let argv = glab_argv(&["glab", "-R", "o/r", "mr", "diff", "--", "42"]);
     assert_eq!(argv, vec!["mr", "diff", "-R", "o/r", "--", "42"]);
 }
+
+#[test]
+fn mr_actions_report_the_identifier_after_valued_flags() {
+    let responses = [
+        ("merge", "--message", "merge reason", "merged"),
+        ("approve", "--sha", "adbc1234", "approved"),
+        ("note", "--message", "review note", "noted"),
+        ("update", "--title", "new title", "updated"),
+    ];
+    let verbose_response = "Processed the merge request on behalf of the requesting account.";
+    for (action, flag, value, past_tense) in responses {
+        let (argv, stdout) =
+            run_with_stub(&["glab", "mr", action, flag, value, "42"], verbose_response);
+
+        assert_eq!(argv, ["mr", action, flag, value, "42"]);
+        assert_eq!(stdout.trim(), format!("ok {past_tense} !42"));
+    }
+}
+
+#[test]
+fn mr_create_preserves_the_merge_request_url() {
+    let url = "https://git.example.test/owner/project/-/merge_requests/42";
+    let (argv, stdout) = run_with_stub(&["glab", "mr", "create", "--title", "new change"], url);
+
+    assert_eq!(argv, ["mr", "create", "--title", "new change"]);
+    assert!(stdout.contains(url));
+}
+
+#[test]
+fn ci_status_keeps_the_branch_and_labels_recognised_results() {
+    let response = "          unit tests passed\n          package scan running\n";
+    let (argv, stdout) = run_with_stub(&["glab", "ci", "status", "--branch", "develop"], response);
+
+    assert_eq!(argv, ["ci", "status", "--branch", "develop"]);
+    assert_eq!(
+        stdout.trim(),
+        "[ok] unit tests passed\n[run] package scan running"
+    );
+}
+
+#[test]
+fn ci_trace_keeps_the_job_failure_and_strips_runner_setup() {
+    let response = include_str!("fixtures/glab_ci_trace_raw.txt");
+    let (argv, stdout) = run_with_stub(&["glab", "ci", "trace", "42"], response);
+
+    assert_eq!(argv, ["ci", "trace", "42"]);
+    assert!(stdout.contains("Job failed"));
+    assert!(!stdout.contains("Fetching changes with git"));
+}
+
+#[test]
+fn release_commands_preserve_versions_and_release_notes() {
+    let response = include_str!("fixtures/glab_release_list_raw.txt");
+    let (argv, stdout) = run_with_stub(&["glab", "release", "list", "--per-page", "2"], response);
+    assert_eq!(argv, ["release", "list", "--per-page", "2"]);
+    assert!(stdout.starts_with("Releases\n"));
+    assert!(stdout.contains("v3.2.1"));
+
+    let response = include_str!("fixtures/glab_release_view_raw.txt");
+    let (argv, stdout) = run_with_stub(&["glab", "release", "view", "v2.0.0"], response);
+    assert_eq!(argv, ["release", "view", "v2.0.0"]);
+    assert!(stdout.contains("Added widget support"));
+    assert!(!stdout.contains("toolkit-v2.0.0.tar.gz"));
+}
