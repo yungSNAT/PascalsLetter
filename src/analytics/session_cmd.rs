@@ -864,6 +864,90 @@ mod tests {
     }
 
     #[test]
+    fn test_bash_program_names_a_rewritten_program_as_rtk_records_it() {
+        // The log keeps the command as typed; RTK's tracking keeps the name it
+        // ran it as (`rtk read`, `rtk rg`), so both sides must key on that.
+        assert_eq!(bash_program("cat src/main.rs"), "read");
+        assert_eq!(bash_program("head -20 src/main.rs"), "read");
+        assert_eq!(bash_program("tail -20 src/main.rs"), "read");
+        assert_eq!(bash_program("rg foo src"), "rg");
+        assert_eq!(program_name("rtk read"), "read");
+        assert_eq!(program_name("rtk rg"), "rg");
+    }
+
+    #[test]
+    fn test_bash_program_reads_quoted_assignments() {
+        assert_eq!(bash_program("MSG=\"hello world\" cargo test"), "cargo");
+        assert_eq!(
+            bash_program("GH_TOKEN=\"$(gh auth token -u X || echo none)\" gh api y"),
+            "gh"
+        );
+        assert_eq!(bash_program("FOO='a b' cargo test"), "cargo");
+    }
+
+    #[test]
+    fn test_bash_program_reads_past_newlines_comments_and_subshells() {
+        assert_eq!(bash_program("cd app\ncargo test"), "cargo");
+        assert_eq!(bash_program("# build\ncargo build"), "cargo");
+        assert_eq!(bash_program("(cd x && make)"), "make");
+    }
+
+    #[test]
+    fn test_tally_breakdown_counts_array_form_bash_output_under_its_program() {
+        let log = log_file(&[
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Bash","input":{"command":"git log"}},{"type":"tool_use","id":"a2","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":[{"type":"text","text":"abcdef"},{"type":"text","text":"gh"}]},{"type":"tool_result","tool_use_id":"a2","content":"xyz"}]}}"#,
+        ]);
+
+        let breakdown = tally_breakdown(&ClaudeProvider, &[log.path().to_path_buf()]);
+
+        assert_eq!(
+            breakdown.by_tool["Bash"],
+            ToolTally {
+                calls: 2,
+                bytes: 11
+            }
+        );
+        assert_eq!(
+            breakdown.by_program["git"],
+            ToolTally { calls: 1, bytes: 8 }
+        );
+        // A Bash call with no command still counts, so the program rows add up
+        // to the Bash row.
+        assert_eq!(
+            breakdown.by_program["(none)"],
+            ToolTally { calls: 1, bytes: 3 }
+        );
+    }
+
+    #[test]
+    fn test_breakdown_report_clips_a_long_tool_name() {
+        let mut breakdown = Breakdown::default();
+        let long = "mcp__ab9d2063-58ca-4fd3-9557-66bcd7046ad8__apply_sensitive_message_label";
+        breakdown.by_tool.insert(
+            long.into(),
+            ToolTally {
+                calls: 1,
+                bytes: 400,
+            },
+        );
+        breakdown.by_tool.insert(
+            "Bash".into(),
+            ToolTally {
+                calls: 1,
+                bytes: 400,
+            },
+        );
+        let report = breakdown_report(&breakdown, None, 1);
+        let rows: Vec<&str> = report.lines().skip(2).take(2).collect();
+        assert_eq!(rows[0].len(), rows[1].len(), "{report}");
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("  mcp__ab9d2063-58ca-4fd3-955 "))
+        );
+    }
+
+    #[test]
     fn test_tally_breakdown_sums_tools_and_programs_across_logs() {
         let first = log_file(&[
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cd x && cargo test"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a"}}]}}"#,
