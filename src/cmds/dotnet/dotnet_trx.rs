@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -225,16 +225,22 @@ fn snapshot(dir: &Path) -> Option<HashMap<PathBuf, Option<[u8; 32]>>> {
                 let path = entry.path();
                 if is_trx(&path) {
                     if let Ok(canonical) = fs::canonicalize(&path) {
-                        reports
+                        let previous = *reports
                             .entry(canonical)
                             .or_insert_with_key(|path| fingerprint(path));
+                        reports.entry(path).or_insert(previous);
                     } else {
                         reports.entry(path).or_insert(None);
                     }
                 }
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        // The run can create a missing output directory. A dangling directory
+        // link was already present and may later expose old reports.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && fs::symlink_metadata(dir)
+                    .is_err_and(|entry| entry.kind() == ErrorKind::NotFound) => {}
         Err(_) => return None,
     }
     Some(reports)
@@ -294,10 +300,14 @@ pub(super) fn parse_trx_files_in_dir(dir: &Path, run: Option<&TrxRun>) -> Option
     let mut merged = None;
     let mut min_start: Option<Timestamp> = None;
     let mut max_finish: Option<Timestamp> = None;
+    let mut seen = HashSet::new();
     for path in trx_paths(dir)? {
         let Some(report) = read_trx_report(&path, run) else {
             continue;
         };
+        if !seen.insert(fs::canonicalize(&path).unwrap_or(path)) {
+            continue;
+        }
         if let Some((start, finish)) = report.bounds {
             min_start = Some(min_start.map_or(start, |prev| prev.min(start)));
             max_finish = Some(max_finish.map_or(finish, |prev| prev.max(finish)));
@@ -562,7 +572,7 @@ mod tests {
         std::os::unix::fs::symlink(external.path().join("missing.trx"), &dangling).unwrap();
 
         let run = TrxRun::start([directory.path()]);
-        assert_eq!(run.previous[0].reports.as_ref().unwrap().len(), 3);
+        assert_eq!(run.previous[0].reports.as_ref().unwrap().len(), 4);
         assert!(run.parse_file(&dangling).is_none());
         assert!(run.parse_file(&report).is_none());
 
@@ -657,7 +667,10 @@ mod tests {
         std::os::unix::fs::symlink(&report, &alias).unwrap();
 
         let result = parse_trx_files_in_dir(directory.path(), Some(&run)).unwrap();
-        assert_eq!((result.total, result.passed, result.project_count), (1, 1, 1));
+        assert_eq!(
+            (result.total, result.passed, result.project_count),
+            (1, 1, 1)
+        );
     }
 
     #[test]
