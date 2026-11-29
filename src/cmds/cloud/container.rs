@@ -389,11 +389,17 @@ fn format_kubectl_pods(json: &Value) -> String {
         for c in containers.into_iter().flatten() {
             restarts_total += c["restartCount"].as_i64().unwrap_or(0);
         }
-        // A crash-looping pod keeps the phase `Running`, so the reason is read first.
+        // A crash-looping pod keeps the phase `Running`, so the reason is read first:
+        // `waiting` in the back-off, `terminated` between the crash and the back-off.
         let crashing = containers
             .into_iter()
             .flatten()
-            .filter_map(|c| c["state"]["waiting"]["reason"].as_str())
+            .filter_map(|c| {
+                let state = &c["state"];
+                state["waiting"]["reason"]
+                    .as_str()
+                    .or(state["terminated"]["reason"].as_str())
+            })
             .find(|w| w.contains("CrashLoop") || w.contains("Error"));
 
         match (phase, crashing) {
