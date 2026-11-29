@@ -1049,6 +1049,9 @@ mod tests {
             ("x $(echo ')' \")\" \\)) y", "x … y"),
             ("x \"<(a)\" >(b) `c \\` d` y", "x \"<(a)\" … … y"),
             ("x $(never closed", "x …"),
+            ("\\é $(a) ü", "\\é … ü"),
+            ("x $(a) \\", "x … \\"),
+            ("x '$(a)", "x '$(a)"),
         ] {
             assert_eq!(blank_substitutions(command), blanked, "{command}");
         }
@@ -1065,6 +1068,13 @@ mod tests {
             "cat"
         );
         assert_eq!(program("cat src/main.rs"), "read");
+        // A part the hook leaves stays as typed when another part's rewrite holds its rewrite.
+        assert_eq!(program("cat a | sort && cat ab"), "cat");
+        assert_eq!(
+            program("cat a | grep x && echo 'rtk read a' && cargo test"),
+            "cat"
+        );
+        assert_eq!(program("cat a | grep x && cat a"), "cat");
     }
 
     #[test]
