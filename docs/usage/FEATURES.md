@@ -534,7 +534,7 @@ rtk git pull [args...]
 rtk git branch [args...]    # Supports -d, -D, -m, etc.
 ```
 
-Shows the current branch, local branches and remote branches compactly.
+Shows the current branch and the local branches. `-a` adds the remote branches, compacted, and `-r` lists only the remote branches.
 
 ---
 
@@ -1276,7 +1276,7 @@ settings.json -> PreToolUse hook
 rtk hook claude (native)
     |
     v
-rtk rewrite "git status"  ->  "rtk git status"
+rtk rewrite -- "git status"  ->  "rtk git status"
     |
     v
 Claude Code runs "rtk git status"
@@ -1321,9 +1321,9 @@ Internal command used by the hooks. The exit code carries the permission decisio
 An integration therefore reads stdout on `0` and `3` (and on `2`, for the block message), and keeps the confirmation prompt on `3`. With `RTK_REWRITE_HOST=openclaw`, an integration that handles approval itself gets `0` in place of every `3` that does not come from an ask rule; an integration that allows without asking on `0` therefore runs `rtk rewrite` without that variable.
 
 ```bash
-rtk rewrite "git status"           # -> "rtk git status" (exit 3 with no rules)
-rtk rewrite "echo hello"           # -> (exit 1, no rewrite)
-rtk rewrite "rtk git status"       # -> "rtk git status" (exit 3 with no rules, unchanged)
+rtk rewrite -- "git status"        # -> "rtk git status" (exit 3 with no rules)
+rtk rewrite -- "echo hello"        # -> (exit 1, no rewrite)
+rtk rewrite -- "rtk git status"    # -> "rtk git status" (exit 3 with no rules, unchanged)
 ```
 
 ### `rtk verify` -- Integrity check
