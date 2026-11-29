@@ -8,6 +8,7 @@ use crate::core::truncate::CAP_WARNINGS;
 use crate::core::utils::{resolved_command, strip_ansi, tool_exists, truncate};
 use anyhow::Result;
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 const MAX_XFAIL: usize = CAP_WARNINGS;
@@ -124,6 +125,7 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
     let mut current_failure: Vec<String> = Vec::new();
     let mut xfail_lines: Vec<String> = Vec::new();
     let mut summary_line = String::new();
+    let mut titles = HashSet::new();
 
     for line in output.lines() {
         let trimmed = line.trim();
@@ -199,7 +201,7 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
             ParseState::Summary => {
                 // FAILED test lines
                 if trimmed.starts_with("FAILED") || trimmed.starts_with("ERROR") {
-                    if !has_block_for(&failures, trimmed) {
+                    if !has_block_for(&titles, trimmed) {
                         failures.push(trimmed.to_string());
                     }
                 } else if trimmed.starts_with("XFAIL") || trimmed.starts_with("XPASS") {
@@ -422,29 +424,38 @@ fn is_block_header(line: &str) -> bool {
         .is_some_and(|title| title.chars().any(|c| c != '_' && !c.is_whitespace()))
 }
 
-/// Whether a short-summary line (`FAILED a.py::Cls::test - msg`) names a test whose
-/// FAILURES or ERRORS block is already kept: `-ra` and `-rfE` print both.
-fn has_block_for(failures: &[String], summary: &str) -> bool {
-    let (outcome, rest) = summary.split_once(' ').unwrap_or((summary, ""));
-    let node = rest.split(" - ").next().unwrap_or(rest);
-    // A block header names the test as `Cls.test[id]`, without its file.
-    let name = node
-        .split_once("::")
-        .map_or_else(|| node.to_string(), |(_, test)| test.replace("::", "."));
+/// Titles of the kept FAILURES and ERRORS blocks (`Cls.test[id]`, `ERROR at setup of test`).
+fn block_titles(failures: &[String]) -> HashSet<String> {
     failures
         .iter()
         .filter_map(|failure| failure.lines().next())
         .filter(|header| is_block_header(header))
-        .map(|header| header.trim_matches('_').trim())
-        .any(|title| match outcome {
-            "FAILED" => title == name,
+        .map(|header| header.trim_matches('_').trim().to_string())
+        .collect()
+}
+
+/// Whether a short-summary line (`FAILED a.py::Cls::test - msg`) names a test whose
+/// FAILURES or ERRORS block is already kept: `-ra` and `-rfE` print both.
+fn has_block_for(titles: &HashSet<String>, summary: &str) -> bool {
+    let (outcome, rest) = summary.split_once(' ').unwrap_or((summary, ""));
+    // The id may itself hold ` - `, so try each cut where pytest's ` - message` could start.
+    let mut nodes =
+        std::iter::once(rest).chain(rest.match_indices(" - ").map(|(at, _)| &rest[..at]));
+    nodes.any(|node| {
+        // A block header names the test as `Cls.test[id]`, without its file; the id keeps its `::`.
+        let test = node.split_once("::").map_or(node, |(_, test)| test);
+        let (path, id) = test.split_at(test.find('[').unwrap_or(test.len()));
+        let name = format!("{}{id}", path.replace("::", "."));
+        match outcome {
+            "FAILED" => titles.contains(name.as_str()),
             _ => {
                 ["ERROR at setup of ", "ERROR at teardown of "]
                     .iter()
-                    .any(|prefix| title.strip_prefix(prefix) == Some(name.as_str()))
-                    || title.strip_prefix("ERROR collecting ") == Some(node)
+                    .any(|prefix| titles.contains(format!("{prefix}{name}").as_str()))
+                    || titles.contains(format!("ERROR collecting {node}").as_str())
             }
-        })
+        }
+    })
 }
 
 fn frame_file(line: &str) -> Option<&str> {
