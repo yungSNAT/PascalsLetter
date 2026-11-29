@@ -438,6 +438,19 @@ Tests: 1, Assertions: 0, Errors: 1."#;
         let result = filter_phpunit_output("FAILURES!\nTests: 0, Assertions: 0, Failures: 2.\n");
         assert_eq!(result, "PHPUnit: 0 tests, 0 assertions, 2 failures");
     }
+
+    #[test]
+    fn test_phpunit_footer_with_the_largest_count_keeps_it() {
+        let max = usize::MAX;
+        let result = filter_phpunit_output(&format!(
+            "There was 1 failure:\n\n1) CartTest::testTotal\nTotals did not match.\n\n\
+             FAILURES!\nTests: {max}, Assertions: 0, Failures: 1.\n"
+        ));
+        assert!(
+            result.starts_with(&format!("PHPUnit: {max} tests, 0 assertions, 1 failures\n")),
+            "got: {result}"
+        );
+    }
 }
 
 #[cfg(test)]

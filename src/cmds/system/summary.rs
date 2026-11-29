@@ -413,6 +413,34 @@ mod tests {
         );
     }
 
+    /// `tokio` contains `ok`, so each FAILED line is also a pass marker.
+    const TOKIO_FAILURES: &str = "test tokio_a ... FAILED\n\
+                                  test tokio_b ... FAILED\n\
+                                  test result: FAILED. 1 passed; 2 failed";
+
+    #[test]
+    fn summarize_tests_prints_the_count_read_rather_than_the_marker_tally() {
+        let mut result = Vec::new();
+        summarize_tests(TOKIO_FAILURES, &mut result);
+        assert!(
+            result.contains(&"   [ok] 1 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_floor_never_exceeds_the_largest_count_read() {
+        let mut result = Vec::new();
+        summarize_tests(
+            &format!("{TOKIO_FAILURES}\ntest result: ok. 1 passed; 0 failed"),
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   [ok] at least 1 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn summarize_tests_lists_a_line_with_ten_failures() {
         let mut result = Vec::new();
