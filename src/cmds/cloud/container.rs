@@ -417,7 +417,7 @@ fn format_kubectl_pods(json: &Value) -> String {
 
     let mut parts = Vec::new();
     if running > 0 {
-        parts.push(format!("{}", running));
+        parts.push(format!("{} running", running));
     }
     if pending > 0 {
         parts.push(format!("{} pending", pending));

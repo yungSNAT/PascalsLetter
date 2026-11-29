@@ -1492,6 +1492,9 @@ fn filter_s3_transfer(output: &str) -> FilterResult {
     for error in errors.iter().take(10) {
         result_lines.push(error.clone());
     }
+    if errors.len() > 10 {
+        result_lines.push(format!("... +{} more errors", errors.len() - 10));
+    }
 
     if result_lines.is_empty() {
         return FilterResult::new(output.to_string());
