@@ -551,9 +551,30 @@ fn split_hint_words(cmd: &str) -> Vec<String> {
 #[test]
 fn windowed_blob_hint_command_returns_the_rest() {
     let repo = setup_repo();
+    assert_hint_command_returns_the_rest(&repo, "HEAD:large.txt");
+}
+
+/// A bare blob id over the 8,192-byte window is windowed too, and its hint's own command
+/// returns the rest of the blob.
+#[test]
+fn windowed_bare_blob_id_hint_command_returns_the_rest() {
+    let repo = setup_repo();
+    let id = String::from_utf8(
+        git(
+            repo.path.as_path(),
+            repo.home.as_path(),
+            &["rev-parse", "HEAD:large.txt"],
+        )
+        .stdout,
+    )
+    .expect("id is ASCII");
+    assert_hint_command_returns_the_rest(&repo, id.trim());
+}
+
+fn assert_hint_command_returns_the_rest(repo: &Repo, arg: &str) {
     let (path, home) = (repo.path.as_path(), repo.home.as_path());
 
-    let out = rtk_show(path, home, &["HEAD:large.txt"]);
+    let out = rtk_show(path, home, &[arg]);
     assert!(out.status.success());
     let shown = String::from_utf8(out.stdout).expect("windowed head is UTF-8");
     let hint = shown
@@ -582,8 +603,7 @@ fn windowed_blob_hint_command_returns_the_rest() {
         .skip(n - 1)
         .map(|l| format!("{l}\n"))
         .collect();
-    let full = String::from_utf8(git(path, home, &["show", "HEAD:large.txt"]).stdout)
-        .expect("blob is UTF-8");
+    let full = String::from_utf8(git(path, home, &["show", arg]).stdout).expect("blob is UTF-8");
 
     assert!(
         tail.lines().count() > 1,
@@ -691,7 +711,7 @@ fn cluster_flag_before_blob_windows_and_recovers_byte_exact() {
     );
 }
 
-/// Bare blob SHA (issue #4823): `rtk git show <blob-sha>` must be byte-for-byte identical
+/// Bare blob SHA (rtk-ai/rtk#4823): `rtk git show <blob-sha>` must be byte-for-byte identical
 /// to `git show <blob-sha>`.
 /// - Non-UTF-8 Latin-1 bytes must not be corrupted by lossy console decoding or U+FFFD;
 /// - Small blobs must not have an extra trailing newline appended;
