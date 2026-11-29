@@ -127,6 +127,9 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
 
     for line in output.lines() {
         let trimmed = line.trim();
+        let section = trimmed
+            .strip_prefix("===")
+            .map(|title| title.trim_matches('=').trim());
 
         // State transitions
         if trimmed.starts_with("===") && trimmed.contains("test session starts") {
@@ -134,9 +137,7 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
             continue;
         // pytest prints setup/teardown/collection errors in an ERRORS section
         // shaped like FAILURES, so both feed the same failure blocks.
-        } else if trimmed.starts_with("===")
-            && (trimmed.contains("FAILURES") || trimmed.contains("ERRORS"))
-        {
+        } else if matches!(section, Some("FAILURES" | "ERRORS")) {
             state = ParseState::Failures;
             if !current_failure.is_empty() {
                 failures.push(current_failure.join("\n"));
@@ -173,10 +174,12 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
                 }
             }
             ParseState::Failures => {
-                // Collect failure details
-                if trimmed.starts_with("===")
-                    && trimmed.trim_matches('=').trim() == "warnings summary"
-                {
+                // Collect failure details. pytest's sections after FAILURES hold no
+                // failures, though XFAILURES, PASSES and XPASSES use the same headers.
+                if matches!(
+                    section,
+                    Some("XFAILURES" | "warnings summary" | "PASSES" | "XPASSES")
+                ) {
                     if !current_failure.is_empty() {
                         failures.push(current_failure.join("\n"));
                         current_failure.clear();
