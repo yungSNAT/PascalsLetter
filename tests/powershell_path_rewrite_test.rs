@@ -12,10 +12,6 @@ use std::io::Write;
 use std::process::Stdio;
 
 /// Commands that are rewritten, with the path text each must keep.
-///
-/// `head`, `tail`, `git -C` and a leading `& "<exe>"` are absent on purpose: the
-/// rewriter leaves them alone, so rewrite exits 1 and the hook answers nothing.
-/// They run unchanged and unfiltered, never as a different command.
 const CASES: &[(&str, &str)] = &[
     (
         r#"git log -- "C:\Program Files\app\file.txt""#,
@@ -52,13 +48,31 @@ const CASES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Commands the rewriter leaves alone: `rewrite` exits 1 and the hook answers
+/// nothing, so they run unchanged and unfiltered, never as a different command.
+const UNCHANGED: &[&str] = &[
+    r#"head -n 5 "C:\My Folder\a.txt""#,
+    r#"tail -n 5 "C:\My Folder\a.txt""#,
+    r#"git -C "C:\My Repo" status"#,
+    r#"& "C:\Program Files\app\tool.exe" --version"#,
+];
+
+fn rewrite(command: &str) -> std::process::Output {
+    common::rtk_command()
+        .args(["rewrite", "--", command])
+        .output()
+        .expect("run rtk rewrite")
+}
+
 #[test]
 fn rewrite_keeps_a_windows_path() {
     for (command, expected) in CASES {
-        let out = common::rtk_command()
-            .args(["rewrite", "--", command])
-            .output()
-            .expect("run rtk rewrite");
+        let out = rewrite(command);
+        // 0 for an allowed rewrite, 3 for one the host still asks about.
+        assert!(
+            matches!(out.status.code(), Some(0 | 3)),
+            "{command}: {out:?}"
+        );
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim_end(),
             *expected,
@@ -67,8 +81,17 @@ fn rewrite_keeps_a_windows_path() {
     }
 }
 
-/// Run `rtk hook copilot` on one payload and parse its JSON answer.
-fn copilot_hook_answer(payload: &str) -> serde_json::Value {
+#[test]
+fn rewrite_leaves_head_tail_git_dash_c_and_call_operator_alone() {
+    for command in UNCHANGED {
+        let out = rewrite(command);
+        assert_eq!(out.status.code(), Some(1), "{command}: {out:?}");
+        assert!(out.stdout.is_empty(), "{command}: {out:?}");
+    }
+}
+
+/// Run `rtk hook copilot` on one payload; it must exit 0.
+fn copilot_hook(payload: &str) -> std::process::Output {
     let root = tempfile::tempdir().expect("tempdir");
     let mut child = common::rtk_command_in(root.path())
         .args(["hook", "copilot"])
@@ -85,7 +108,41 @@ fn copilot_hook_answer(payload: &str) -> serde_json::Value {
         .write_all(payload.as_bytes())
         .expect("write payload");
     let out = child.wait_with_output().expect("wait rtk");
+    assert_eq!(out.status.code(), Some(0), "{payload}: {out:?}");
+    out
+}
+
+/// Run `rtk hook copilot` on one payload and parse its JSON answer.
+fn copilot_hook_answer(payload: &str) -> serde_json::Value {
+    let out = copilot_hook(payload);
     serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("{payload}: {err}: {out:?}"))
+}
+
+/// Both Copilot payload shapes for one command.
+fn copilot_payloads(command: &str) -> [String; 2] {
+    [
+        serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        })
+        .to_string(),
+        serde_json::json!({
+            "toolName": "powershell",
+            "toolArgs": serde_json::json!({ "command": command }).to_string(),
+        })
+        .to_string(),
+    ]
+}
+
+/// The hook gives no answer, so neither `updatedInput` nor `modifiedArgs`.
+#[test]
+fn copilot_hook_leaves_head_tail_git_dash_c_and_call_operator_alone() {
+    for command in UNCHANGED {
+        for payload in copilot_payloads(command) {
+            let out = copilot_hook(&payload);
+            assert!(out.stdout.is_empty(), "{payload}: {out:?}");
+        }
+    }
 }
 
 /// The same commands through Copilot CLI's current hook payload, which reports
