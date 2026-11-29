@@ -87,7 +87,7 @@ When an LLM agent runs a command (e.g., `git status`):
 
 1. The agent fires a `PreToolUse` event (or equivalent) containing the command as JSON
 2. The hook script reads the JSON, extracts the command string
-3. The hook calls `rtk rewrite "git status"` as a subprocess
+3. The hook calls `rtk rewrite -- "git status"` as a subprocess
 4. `rtk rewrite` consults the command registry and returns `rtk git status`
 5. The hook sends a response telling the agent to use the rewritten command
 6. If anything fails (jq missing, rtk not found, no match), the hook exits silently -- the raw command runs unchanged
