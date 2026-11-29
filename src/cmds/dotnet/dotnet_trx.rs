@@ -133,6 +133,7 @@ struct TrxRouteEntry {
 struct TrxSnapshot {
     targets: HashMap<PathBuf, Option<[u8; 32]>>,
     aliases: HashMap<PathBuf, Option<[u8; 32]>>,
+    unavailable: Vec<PathBuf>,
 }
 
 struct TrxReport {
@@ -148,18 +149,20 @@ impl TrxRun {
             let configured = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
             let entry = directory_entry_location(&configured);
             let canonical = fs::canonicalize(&configured).ok();
-            let expected = if canonical.is_none() {
-                expected_directory_location(&entry)
-            } else {
-                None
-            };
+            let mut entries = Vec::new();
+            let expected = project_directory(&configured, &mut entries);
             let path = canonical
                 .as_ref()
                 .or(expected.as_ref())
                 .unwrap_or(&entry)
                 .clone();
+            entries.push(TrxRouteEntry {
+                name: entry.clone(),
+                anchor: entry,
+                starting_target: path.clone(),
+            });
             let route = TrxRoute {
-                entries: configured_route_entries(&configured, entry, &path),
+                entries,
                 path: configured,
             };
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
@@ -225,7 +228,6 @@ impl TrxRun {
             .as_deref()
             .zip(path.file_name())
             .map(|(dir, name)| dir.join(name));
-        let contains = |dir: &Path| dir == parent || reported_parent.as_deref() == Some(dir);
         let under = |dir: &Path| {
             canonical.starts_with(dir)
                 || reported_parent
@@ -233,6 +235,7 @@ impl TrxRun {
                     .is_some_and(|path| path.starts_with(dir))
         };
         let mut known_location = false;
+        let mut unavailable_location = false;
         let mut recorded_target = false;
         let mut rejected_entry = false;
         let mut retargeted = Vec::new();
@@ -245,17 +248,22 @@ impl TrxRun {
         };
         for directory in &self.previous {
             for configured in &directory.configured_paths {
+                if configured.entries.iter().any(|entry| {
+                    (reported_locations.contains(&entry.anchor)
+                        || reported_routes
+                            .iter()
+                            .any(|name| name.starts_with(&entry.name)))
+                        && fs::canonicalize(&entry.anchor)
+                            .is_ok_and(|now| now != entry.starting_target)
+                }) {
+                    return Some(false);
+                }
                 let Ok(resolved) = fs::canonicalize(&configured.path) else {
                     continue;
                 };
                 let direct_path = reported_dir
                     .as_deref()
                     .is_some_and(|dir| dir.starts_with(&configured.path));
-                let named = |entry: &TrxRouteEntry| {
-                    reported_routes
-                        .iter()
-                        .any(|name| name.starts_with(&entry.name))
-                };
                 if resolved == directory.path {
                     if under(&resolved)
                         && (direct_path
@@ -267,26 +275,28 @@ impl TrxRun {
                     {
                         stable_routes.push(resolved);
                     }
-                } else if direct_path
-                    || configured.entries.iter().any(|entry| {
-                        named(entry)
-                            && fs::canonicalize(&entry.anchor)
-                                .is_ok_and(|now| now != entry.starting_target)
-                    })
-                {
+                } else if direct_path {
                     return Some(false);
                 } else if under(&resolved) {
                     retargeted.push(resolved);
                 }
             }
-            // The directory scan took stock of physical .trx files in this folder.
-            known_location |= parent == directory.path && is_trx(&canonical);
             let Some(reports) = &directory.reports else {
-                if contains(&directory.path) {
-                    return Some(false);
-                }
+                unavailable_location |= under(&directory.path);
                 continue;
             };
+            if reports.unavailable.iter().any(|dir| under(dir)) {
+                unavailable_location = true;
+            } else if is_trx(&canonical) {
+                known_location |= parent == directory.path
+                    || ((reported_locations.contains(&directory.path)
+                        || stable_routes.contains(&directory.path))
+                        && parent.starts_with(&directory.path)
+                        && parent
+                            .ancestors()
+                            .take_while(|entry| *entry != directory.path)
+                            .all(|entry| reported_locations.contains(entry)));
+            }
             if let Some(previous) = reports.targets.get(&canonical) {
                 if rejects(previous) {
                     return Some(false);
@@ -320,6 +330,9 @@ impl TrxRun {
         }
         // A recorded physical target supplies the evidence after its alias moves.
         if rejected_entry && !recorded_target {
+            return Some(false);
+        }
+        if unavailable_location && !(known_location || recorded_target) {
             return Some(false);
         }
         (known_location || recorded_target).then_some(true)
@@ -373,51 +386,37 @@ fn directory_entry_location(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn configured_route_entries(path: &Path, entry: PathBuf, expected: &Path) -> Vec<TrxRouteEntry> {
-    let mut entries = vec![TrxRouteEntry {
-        name: entry.clone(),
-        anchor: entry,
-        starting_target: expected.to_path_buf(),
-    }];
-    // Retain the name and target of each redirecting entry separately. A logger
-    // can use a stable inner link without passing through an outer link that moved.
-    for ancestor in path
-        .ancestors()
-        .skip(1)
-        .filter(|part| part.file_name().is_some())
-    {
-        let Ok(resolved) = fs::canonicalize(ancestor) else {
-            continue;
-        };
-        let entry = directory_entry_location(ancestor);
-        if resolved != entry
-            && let Ok(suffix) = path.strip_prefix(ancestor)
-        {
-            entries.push(TrxRouteEntry {
-                name: entry.join(suffix),
-                anchor: entry,
-                starting_target: resolved,
-            });
-        }
-    }
-    entries
-}
-
-fn expected_directory_location(entry: &Path) -> Option<PathBuf> {
-    // Model missing components as ordinary directories and follow existing
-    // links before resolving any parent component.
+fn project_directory(path: &Path, redirects: &mut Vec<TrxRouteEntry>) -> Option<PathBuf> {
+    // Record each redirect even if a missing component makes the rest of the
+    // configured route unavailable. Resolve a link before applying `..`.
     let mut expected = PathBuf::new();
-    for part in entry.components() {
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
         if part == Component::ParentDir {
             expected.pop();
             continue;
         }
         expected.push(part);
+        if part == Component::RootDir {
+            if let Ok(root) = fs::canonicalize(&expected) {
+                expected = root;
+            }
+            continue;
+        }
         if !matches!(part, Component::Normal(_)) {
             continue;
         }
         match fs::canonicalize(&expected) {
-            Ok(directory) if directory.is_dir() => expected = directory,
+            Ok(directory) if directory.is_dir() => {
+                if directory != expected {
+                    redirects.push(TrxRouteEntry {
+                        name: expected.join(parts.as_path()),
+                        anchor: expected,
+                        starting_target: directory.clone(),
+                    });
+                }
+                expected = directory;
+            }
             Err(error)
                 if error.kind() == ErrorKind::NotFound
                     && fs::symlink_metadata(&expected)
@@ -430,34 +429,43 @@ fn expected_directory_location(entry: &Path) -> Option<PathBuf> {
 
 fn snapshot(dir: &Path) -> Option<TrxSnapshot> {
     let mut reports = TrxSnapshot::default();
-    match fs::read_dir(dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.ok()?;
-                let path = entry.path();
-                if is_trx(&path) {
-                    if let Ok(canonical) = fs::canonicalize(&path) {
-                        let alias = path != canonical;
-                        let previous = *reports
-                            .targets
-                            .entry(canonical)
-                            .or_insert_with_key(|path| fingerprint(path));
-                        if alias {
-                            reports.aliases.insert(path, previous);
-                        }
-                    } else {
-                        reports.aliases.insert(path, None);
-                    }
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Some(reports),
+        _ => return None,
+    }
+    // Walk the physical directory only. Configured directory links are handled
+    // by the caller before this scan.
+    for entry in walkdir::WalkDir::new(dir)
+        .follow_root_links(false)
+        .min_depth(1)
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let unavailable = error.path().unwrap_or(dir);
+                if unavailable == dir {
+                    return None;
                 }
+                reports.unavailable.push(unavailable.to_path_buf());
+                continue;
+            }
+        };
+        let path = entry.into_path();
+        if is_trx(&path) {
+            if let Ok(canonical) = fs::canonicalize(&path) {
+                let alias = path != canonical;
+                let previous = *reports
+                    .targets
+                    .entry(canonical)
+                    .or_insert_with_key(|path| fingerprint(path));
+                if alias {
+                    reports.aliases.insert(path, previous);
+                }
+            } else {
+                reports.aliases.insert(path, None);
             }
         }
-        // The run can create a missing output directory. A dangling directory
-        // link was already present and may later expose old reports.
-        Err(error)
-            if error.kind() == ErrorKind::NotFound
-                && fs::symlink_metadata(dir)
-                    .is_err_and(|entry| entry.kind() == ErrorKind::NotFound) => {}
-        Err(_) => return None,
     }
     Some(reports)
 }
@@ -1128,7 +1136,7 @@ mod tests {
         fs::create_dir(stable.join("nested")).unwrap();
         let current = stable.join("nested/current.trx");
         fs::write(&current, UNTIMED_TRX).unwrap();
-        set_mtime(&current, run.started_at + Duration::from_secs(2));
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
 
         assert_eq!(run.parse_file(&current).unwrap().passed, 1);
         assert!(run.parse_file(&alias.join("nested/current.trx")).is_none());
@@ -1145,9 +1153,47 @@ mod tests {
             run.parse_file(&alternate.join("nested/current.trx"))
                 .is_none()
         );
+    }
 
+    #[test]
+    fn trx_snapshot_rejects_touched_nested_reports() {
+        let root = crate::core::test_isolation::tempdir();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let stale = nested.join("stale.trx");
+        fs::write(&stale, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([root.path()]);
+
+        set_mtime(&stale, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&stale).is_none());
+    }
+
+    #[test]
+    fn trx_snapshot_accepts_new_nested_reports_with_coarse_mtime() {
+        let root = crate::core::test_isolation::tempdir();
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let run = TrxRun::start([root.path()]);
+
+        let current = nested.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
         set_mtime(&current, run.started_at - Duration::from_secs(2));
-        assert!(run.parse_file(&current).is_none());
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_accepts_a_new_nested_report_at_the_projected_directory() {
+        let root = crate::core::test_isolation::tempdir();
+        let nested = root.path().join("results/nested");
+        fs::create_dir_all(&nested).unwrap();
+        let configured = root.path().join("missing/../results");
+        let run = TrxRun::start([configured.as_path()]);
+
+        let current = nested.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
     }
 
     #[cfg(unix)]
@@ -1279,6 +1325,45 @@ mod tests {
             .path()
             .join("detour/../alias/missing/../results/current.trx");
         assert!(run.parse_file(&alternate).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_rejects_a_moved_inner_link_after_an_unresolved_component() {
+        let root = crate::core::test_isolation::tempdir();
+        let original = root.path().join("original");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let replacement = second.join("results");
+        fs::create_dir(&original).unwrap();
+        for target in [&first, &second] {
+            fs::create_dir_all(target.join("nested")).unwrap();
+            fs::create_dir(target.join("results")).unwrap();
+        }
+        let link = original.join("link");
+        std::os::unix::fs::symlink(first.join("nested"), &link).unwrap();
+        let configured = original.join("missing/../link/../results");
+        let stale = replacement.join("stale.trx");
+        fs::write(&stale, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([configured.as_path()]);
+        let independent = TrxRun::start([configured.as_path(), replacement.as_path()]);
+
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(second.join("nested"), &link).unwrap();
+        set_mtime(&stale, independent.started_at + Duration::from_secs(2));
+        let announced = original.join("link/../results/stale.trx");
+        assert!(run.parse_file(&announced).is_none());
+        assert!(independent.parse_file(&announced).is_none());
+
+        let current = replacement.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, independent.started_at - Duration::from_secs(2));
+        assert_eq!(independent.parse_file(&current).unwrap().passed, 1);
+        assert!(
+            independent
+                .parse_file(&original.join("link/../results/current.trx"))
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
