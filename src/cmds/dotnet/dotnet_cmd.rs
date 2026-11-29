@@ -3284,6 +3284,22 @@ mod tests {
         assert_eq!((summary.total, summary.passed, summary.failed), (2, 1, 1));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_reported_trx_files_counts_a_report_once_through_file_aliases() {
+        let directory = test_isolation::tempdir();
+        let report = directory.path().join("report.trx");
+        let alias = directory.path().join("alias.trx");
+        fs::write(&report, trx_with_counts(2, 1, 1)).expect("write report");
+        std::os::unix::fs::symlink(&report, &alias).expect("link report");
+
+        let merged =
+            parse_reported_trx_files(&[alias, report], &dotnet_trx::TrxRun::after(UNIX_EPOCH))
+                .expect("report parses");
+        assert_eq!(merged.project_count, 1);
+        assert_eq!((merged.total, merged.passed, merged.failed), (2, 1, 1));
+    }
+
     #[test]
     fn test_find_reported_trx_paths_scans_adjacent_markers_and_deduplicates() {
         let paths = find_reported_trx_paths(
