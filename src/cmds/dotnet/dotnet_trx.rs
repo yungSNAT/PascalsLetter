@@ -115,7 +115,13 @@ pub(super) struct TrxRun {
 struct TrxDirectory {
     path: PathBuf,
     configured_paths: Vec<PathBuf>,
-    reports: Option<HashMap<PathBuf, Option<[u8; 32]>>>,
+    reports: Option<TrxSnapshot>,
+}
+
+#[derive(Default)]
+struct TrxSnapshot {
+    targets: HashMap<PathBuf, Option<[u8; 32]>>,
+    aliases: HashMap<PathBuf, Option<[u8; 32]>>,
 }
 
 struct TrxReport {
@@ -196,10 +202,17 @@ impl TrxRun {
                     .as_ref()
                     .is_some_and(|path| path.starts_with(dir))
         };
-        let mut known = false;
+        let mut known_location = false;
+        let mut recorded_target = false;
+        let mut rejected_entry = false;
         let mut retargeted = Vec::new();
         let mut stable_routes = Vec::new();
         let mut current: Option<[u8; 32]> = None;
+        let mut rejects = |previous: &Option<[u8; 32]>| {
+            previous.as_ref().is_none_or(|old| {
+                *old == *current.get_or_insert_with(|| Sha256::digest(content).into())
+            })
+        };
         for directory in &self.previous {
             for configured in &directory.configured_paths {
                 let Ok(resolved) = fs::canonicalize(configured) else {
@@ -216,28 +229,30 @@ impl TrxRun {
                     retargeted.push(resolved);
                 }
             }
-            // A new link in a snapshotted directory can name an older external file.
-            // An external target needs its own fingerprint or mtime evidence.
-            known |= parent == directory.path;
+            // The directory scan took stock of physical .trx files in this folder.
+            known_location |= parent == directory.path && is_trx(&canonical);
             let Some(reports) = &directory.reports else {
                 if contains(&directory.path) {
                     return Some(false);
                 }
                 continue;
             };
-            // A reported entry can become resolvable after the snapshot.
-            let entry = reported_entry.as_ref().and_then(|entry| reports.get(entry));
-            let target = reports.get(&canonical);
-            let fingerprints = [entry, reports.get(path), target];
-            for previous in fingerprints.into_iter().flatten() {
-                let Some(old) = previous else {
-                    return Some(false);
-                };
-                if *old == *current.get_or_insert_with(|| Sha256::digest(content).into()) {
+            if let Some(previous) = reports.targets.get(&canonical) {
+                if rejects(previous) {
                     return Some(false);
                 }
+                recorded_target = true;
             }
-            known |= target.is_some();
+            rejected_entry |= [reported_entry.as_deref(), Some(path)]
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    reports
+                        .aliases
+                        .get(entry)
+                        .or_else(|| reports.targets.get(entry))
+                })
+                .any(&mut rejects);
         }
         // A stable ancestor authorises the entry only if the logger walked every
         // intervening directory entry on its way to the retargeted destination.
@@ -253,7 +268,11 @@ impl TrxRun {
         }) {
             return Some(false);
         }
-        known.then_some(true)
+        // A recorded physical target supplies the evidence after its alias moves.
+        if rejected_entry && !recorded_target {
+            return Some(false);
+        }
+        (known_location || recorded_target).then_some(true)
     }
 
     #[cfg(test)]
@@ -322,8 +341,8 @@ fn expected_directory_location(path: &Path) -> PathBuf {
     expected
 }
 
-fn snapshot(dir: &Path) -> Option<HashMap<PathBuf, Option<[u8; 32]>>> {
-    let mut reports = HashMap::new();
+fn snapshot(dir: &Path) -> Option<TrxSnapshot> {
+    let mut reports = TrxSnapshot::default();
     match fs::read_dir(dir) {
         Ok(entries) => {
             for entry in entries {
@@ -331,12 +350,16 @@ fn snapshot(dir: &Path) -> Option<HashMap<PathBuf, Option<[u8; 32]>>> {
                 let path = entry.path();
                 if is_trx(&path) {
                     if let Ok(canonical) = fs::canonicalize(&path) {
+                        let alias = path != canonical;
                         let previous = *reports
+                            .targets
                             .entry(canonical)
                             .or_insert_with_key(|path| fingerprint(path));
-                        reports.entry(path).or_insert(previous);
+                        if alias {
+                            reports.aliases.insert(path, previous);
+                        }
                     } else {
-                        reports.entry(path).or_insert(None);
+                        reports.aliases.insert(path, None);
                     }
                 }
             }
@@ -684,7 +707,9 @@ mod tests {
         std::os::unix::fs::symlink(external.path().join("missing.trx"), &dangling).unwrap();
 
         let run = TrxRun::start([directory.path()]);
-        assert_eq!(run.previous[0].reports.as_ref().unwrap().len(), 4);
+        let snapshot = run.previous[0].reports.as_ref().unwrap();
+        assert_eq!(snapshot.targets.len(), 2);
+        assert_eq!(snapshot.aliases.len(), 2);
         assert!(run.parse_file(&dangling).is_none());
         assert!(run.parse_file(&report).is_none());
 
