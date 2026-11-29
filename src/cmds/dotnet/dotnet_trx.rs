@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 /// A reader for the XML files dotnet tooling and hand edits produce, shared with the
@@ -132,12 +132,22 @@ impl TrxRun {
             let canonical = fs::canonicalize(&configured).ok();
             let path = canonical
                 .clone()
-                .unwrap_or_else(|| directory_entry_location(&configured));
+                .unwrap_or_else(|| expected_directory_location(&configured));
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
                 record.configured_paths.push(configured);
                 continue;
             }
-            let reports = snapshot(canonical.as_deref().unwrap_or(&configured));
+            let reports = if canonical.is_some() {
+                snapshot(&path)
+            } else {
+                snapshot(&configured).and_then(|reports| {
+                    if path == configured {
+                        Some(reports)
+                    } else {
+                        snapshot(&path)
+                    }
+                })
+            };
             previous.push(TrxDirectory {
                 path,
                 configured_paths: vec![configured],
@@ -229,11 +239,17 @@ impl TrxRun {
             }
             known |= target.is_some();
         }
-        // Each retargeted destination needs a stable route into its tree.
+        // A stable ancestor authorises the entry only if the logger walked every
+        // intervening directory entry on its way to the retargeted destination.
         if retargeted.iter().any(|destination| {
-            !stable_routes
-                .iter()
-                .any(|route| route.starts_with(destination))
+            !stable_routes.iter().any(|route| {
+                route.starts_with(destination)
+                    || (destination.starts_with(route)
+                        && destination
+                            .ancestors()
+                            .take_while(|entry| *entry != route)
+                            .all(|entry| reported_locations.contains(entry)))
+            })
         }) {
             return Some(false);
         }
@@ -286,6 +302,24 @@ fn directory_entry_location(path: &Path) -> PathBuf {
             Some(parent.join(suffix))
         })
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn expected_directory_location(path: &Path) -> PathBuf {
+    let entry = directory_entry_location(path);
+    if !entry.components().any(|part| part == Component::ParentDir) {
+        return entry;
+    }
+    // The existing prefix is canonical. The remaining components describe the
+    // location expected if the run creates ordinary directories.
+    let mut expected = PathBuf::new();
+    for part in entry.components() {
+        if part == Component::ParentDir {
+            expected.pop();
+        } else {
+            expected.push(part);
+        }
+    }
+    expected
 }
 
 fn snapshot(dir: &Path) -> Option<HashMap<PathBuf, Option<[u8; 32]>>> {
