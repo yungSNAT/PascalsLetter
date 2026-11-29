@@ -3886,7 +3886,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
 
     // Detect list-mode flags
     let has_list_flag = tokens.iter().any(|t| match t.kind {
-        TokenKind::Short => matches!(t.text, "a" | "r"),
+        TokenKind::Short => matches!(t.text, "a" | "l" | "r"),
         TokenKind::Long => matches!(
             t.text,
             "all"
@@ -3983,8 +3983,13 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     let filtered = filter_branch_output(&result.stdout);
     let filtered = never_worse(&result.stdout, &filtered).to_string();
     // git prints nothing for a repository with no branches yet; neither does rtk.
+    // The raw listing kept by `never_worse` already ends in a newline.
     if !filtered.is_empty() {
-        println!("{}", filtered);
+        if filtered.ends_with('\n') {
+            print!("{filtered}");
+        } else {
+            println!("{filtered}");
+        }
     }
 
     timer.track(
@@ -4035,7 +4040,10 @@ fn filter_branch_output(output: &str) -> String {
     }
 
     let mut result = Vec::new();
-    result.push(format!("* {}", current));
+    // An orphan branch before its first commit is not listed: no current line.
+    if !current.is_empty() {
+        result.push(format!("* {}", current));
+    }
 
     if !local.is_empty() {
         for b in &local {
