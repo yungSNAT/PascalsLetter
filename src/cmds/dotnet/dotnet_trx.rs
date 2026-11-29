@@ -534,6 +534,51 @@ mod tests {
         assert_eq!(run.parse_file(&report).unwrap().passed, 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_uses_recorded_fingerprints_for_linked_reports() {
+        let directory = crate::core::test_isolation::tempdir();
+        let external = crate::core::test_isolation::tempdir();
+        let target = external.path().join("report.trx");
+        let alias = directory.path().join("alias.trx");
+        fs::write(&target, UNTIMED_TRX).unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+        let run = TrxRun::start([directory.path()]);
+        let passed = |path: &Path| run.parse_file(path).map(|result| result.passed);
+        set_mtime(&target, run.started_at + Duration::from_secs(2));
+        let unchanged = [passed(&alias), passed(&target)];
+
+        let revised = r#"<TestRun><Counters total="2" passed="2"/></TestRun>"#;
+        fs::write(&target, revised).unwrap();
+        set_mtime(&target, run.started_at - Duration::from_secs(10));
+        let rewritten = [passed(&alias), passed(&target)];
+        assert_eq!((unchanged, rewritten), ([None, None], [Some(2), Some(2)]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_rejects_an_untimed_link_that_was_unavailable() {
+        let directory = crate::core::test_isolation::tempdir();
+        let external = crate::core::test_isolation::tempdir();
+        let target = external.path().join("new-target.trx");
+        let alias = directory.path().join("alias.trx");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+        let run = TrxRun::start([directory.path()]);
+        fs::write(&target, UNTIMED_TRX).unwrap();
+        set_mtime(&target, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&alias).is_none());
+    }
+
+    #[test]
+    fn trx_snapshot_records_a_configured_directory_once() {
+        let directory = crate::core::test_isolation::tempdir();
+        let canonical = fs::canonicalize(directory.path()).unwrap();
+        let run = TrxRun::start([directory.path(), canonical.as_path()]);
+        assert_eq!(run.previous.len(), 1);
+    }
+
     #[test]
     fn trx_snapshot_accepts_a_new_report_with_inverted_times() {
         let directory = crate::core::test_isolation::tempdir();
