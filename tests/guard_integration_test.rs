@@ -456,6 +456,30 @@ fn git_branch_dash_l_with_a_pattern_lists_the_matching_branches() {
     assert_rtk_git_prints_as_git(dir.path(), &["branch", "-l", "ma*"]);
 }
 
+/// Output whose shape the user chose (a format, a sort order, columns) and
+/// `--show-current` reach the caller exactly as git prints them: a script
+/// reading `--format` output must not get rtk's indentation.
+#[test]
+fn git_branch_user_shaped_output_prints_as_git() {
+    // One branch: the indented compact view is no more tokens than git's text.
+    let dir = init_git_repo();
+    for args in [
+        &["branch", "--format=%(refname:short)"][..],
+        &["branch", "--format=%(objectname)"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+
+    git_in_dir(dir.path(), &["branch", "zeta"]);
+    for args in [
+        &["branch", "--sort=-refname"][..],
+        &["branch", "--list", "--column=always"],
+        &["branch", "--show-current"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
 #[test]
 fn git_branch_raw_listing_kept_by_the_guard_gains_no_blank_line() {
     // The compact view (`* main` plus a remote-only section) is longer than
