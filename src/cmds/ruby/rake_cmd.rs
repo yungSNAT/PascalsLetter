@@ -202,7 +202,7 @@ fn build_minitest_summary(summary: &str, failures: &[String]) -> String {
 
     result.push('\n');
 
-    for failure in failures.iter().take(MAX_RAKE_FAILURES) {
+    for (i, failure) in failures.iter().take(MAX_RAKE_FAILURES).enumerate() {
         let lines: Vec<&str> = failure.lines().collect();
         // First line is like "  1) Failure:" or "  1) Error:"
         if let Some(header) = lines.first() {
