@@ -309,50 +309,19 @@ fn filter_migrate_dev(output: &str) -> String {
 
 /// Filter migrate status output
 fn filter_migrate_status(output: &str) -> String {
-    // Prisma exits 0 only when the history is up to date, and then prints how many
-    // migrations it found instead of listing them.
-    if output.contains("Database schema is up to date!") {
-        let found = output
-            .lines()
-            .find(|line| line.contains("found in prisma/migrations"))
-            .and_then(extract_number)
-            .unwrap_or(0);
-        return format!("Migrations: {found} applied, 0 pending");
+    // On exit 0 Prisma 7.10.1 prints the number of migration folders and
+    // `Database schema is up to date!`, also when the database holds migrations the
+    // folder lacks, so only Prisma's own words are repeated. Its only other exit-0
+    // return is empty; anything else passes through.
+    if !output.contains("Database schema is up to date!") {
+        return output.trim().to_string();
     }
-
-    let mut applied_count = 0;
-    let mut pending_count = 0;
-    let mut latest_migration = String::new();
-
-    for line in output.lines() {
-        if line.contains("applied") {
-            applied_count += 1;
-            if latest_migration.is_empty()
-                && line.contains("202")
-                && let Some(pos) = line.find("202")
-            {
-                let end = line[pos..]
-                    .find(|c: char| c.is_whitespace())
-                    .unwrap_or(line.len() - pos);
-                latest_migration = line[pos..pos + end].to_string();
-            }
-        }
-        if line.contains("pending") || line.contains("unapplied") {
-            pending_count += 1;
-        }
-    }
-
-    let mut result = String::new();
-    result.push_str(&format!(
-        "Migrations: {} applied, {} pending\n",
-        applied_count, pending_count
-    ));
-
-    if !latest_migration.is_empty() {
-        result.push_str(&format!("Latest: {}\n", latest_migration));
-    }
-
-    result.trim().to_string()
+    let found = output
+        .lines()
+        .find(|line| line.contains("found in prisma/migrations"))
+        .and_then(extract_number)
+        .unwrap_or(0);
+    format!("Migrations: {found} found, up to date")
 }
 
 /// Filter migrate deploy output
