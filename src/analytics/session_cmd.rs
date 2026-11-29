@@ -1,13 +1,15 @@
 //! Compares RTK-routed vs raw commands in a coding session.
 
-use crate::core::utils::format_tokens;
+use crate::core::tracking::{Tracker, program_name};
+use crate::core::utils::{days_ago_cutoff, format_tokens};
 use crate::discover::is_already_rtk;
 use crate::discover::provider::{
-    ClaudeProvider, ExtractedCommand, SessionProvider, TokenUsage, ToolOutputBytes,
+    ClaudeProvider, ExtractedCommand, SessionProvider, TokenUsage, ToolOutputBytes, ToolTally,
 };
 use crate::discover::registry::{Classification, classify_command, split_command_chain};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -143,6 +145,139 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
     report
 }
 
+/// The program a Bash call's output is credited to: the first part of its
+/// chain that runs something other than `cd`, so `cd app && cargo test` is cargo.
+fn bash_program(command: &str) -> String {
+    split_command_chain(command)
+        .into_iter()
+        .map(program_name)
+        .find(|program| !program.is_empty() && program != "cd")
+        .unwrap_or_else(|| "(none)".to_string())
+}
+
+/// Tool output in a set of session logs, by tool and, for Bash, by program.
+#[derive(Default)]
+struct Breakdown {
+    by_tool: HashMap<String, ToolTally>,
+    by_program: HashMap<String, ToolTally>,
+    logs_read: usize,
+    unparsed_lines: usize,
+}
+
+fn tally_breakdown(provider: &ClaudeProvider, paths: &[PathBuf]) -> Breakdown {
+    let mut breakdown = Breakdown::default();
+    for path in paths {
+        let Ok((by_tool, unparsed_lines)) = provider.tool_output_by_tool(path) else {
+            continue;
+        };
+        breakdown.logs_read += 1;
+        breakdown.unparsed_lines += unparsed_lines;
+        for (tool, tally) in by_tool {
+            let total = breakdown.by_tool.entry(tool).or_default();
+            total.calls += tally.calls;
+            total.bytes += tally.bytes;
+        }
+        for cmd in provider.extract_commands(path).unwrap_or_default() {
+            if let Some(bytes) = cmd.output_len {
+                let total = breakdown
+                    .by_program
+                    .entry(bash_program(&cmd.command))
+                    .or_default();
+                total.calls += 1;
+                total.bytes += bytes;
+            }
+        }
+    }
+    breakdown
+}
+
+/// Largest first, then by name, at most `limit` rows.
+fn largest(tallies: &HashMap<String, ToolTally>, limit: usize) -> Vec<(&str, ToolTally)> {
+    let mut rows: Vec<(&str, ToolTally)> = tallies
+        .iter()
+        .map(|(name, t)| (name.as_str(), *t))
+        .collect();
+    rows.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| a.0.cmp(b.0)));
+    rows.truncate(limit);
+    rows
+}
+
+const BREAKDOWN_ROWS: usize = 10;
+/// Days of session logs `rtk session` reads.
+const BREAKDOWN_DAYS: u64 = 30;
+
+/// Which tools and programs filled the agent's context, and what RTK's own
+/// record says it saved on each program. `saved` is `None` when RTK's tracking
+/// database could not be read.
+fn breakdown_report(
+    breakdown: &Breakdown,
+    saved: Option<&HashMap<String, usize>>,
+    logs_total: usize,
+) -> String {
+    let all: usize = breakdown.by_tool.values().map(|t| t.bytes).sum();
+    if all == 0 {
+        return format!(
+            "No tool output logged in the last {BREAKDOWN_DAYS} days ({} of {logs_total} sessions read).",
+            breakdown.logs_read
+        );
+    }
+    let mut report = format!(
+        "Tool output by tool, last {BREAKDOWN_DAYS} days ({} of {logs_total} sessions):\n  \
+         {:<28}{:>7}{:>9}{:>7}",
+        breakdown.logs_read, "Tool", "Calls", "Tokens", "Share"
+    );
+    for (tool, tally) in largest(&breakdown.by_tool, BREAKDOWN_ROWS) {
+        report.push_str(&format!(
+            "\n  {tool:<28}{:>7}{:>9}{:>6.0}%",
+            tally.calls,
+            format_tokens(tally.bytes / 4),
+            tally.bytes as f64 / all as f64 * 100.0
+        ));
+    }
+    if breakdown.by_tool.len() > BREAKDOWN_ROWS {
+        report.push_str(&format!(
+            "\n  ({} more tools)",
+            breakdown.by_tool.len() - BREAKDOWN_ROWS
+        ));
+    }
+    if !breakdown.by_program.is_empty() {
+        report.push_str(&format!(
+            "\nBash output by program:\n  {:<28}{:>7}{:>9}{:>9}",
+            "Program", "Calls", "Tokens", "Saved"
+        ));
+        for (program, tally) in largest(&breakdown.by_program, BREAKDOWN_ROWS) {
+            let saved = saved.map_or_else(
+                || "-".to_string(),
+                |saved| format_tokens(saved.get(program).copied().unwrap_or(0)),
+            );
+            report.push_str(&format!(
+                "\n  {program:<28}{:>7}{:>9}{saved:>9}",
+                tally.calls,
+                format_tokens(tally.bytes / 4),
+            ));
+        }
+    }
+    report.push_str(
+        "\n  Tokens are estimated as text bytes / 4, as RTK estimates them, from the \
+         text each call returned after any filtering. Images and subagent logs are \
+         not counted.",
+    );
+    report.push_str(match saved {
+        Some(_) => {
+            "\n  Saved is RTK's own record for the same days, from every project and agent \
+             that ran RTK, so it need not come from these sessions."
+        }
+        None => "\n  Saved is blank: RTK's tracking database could not be read.",
+    });
+    if breakdown.unparsed_lines > 0 {
+        report.push_str(&format!(
+            "\n  Log lines that could not be read, so are not counted: {}",
+            breakdown.unparsed_lines
+        ));
+    }
+    report
+}
+
 /// Sort `paths` newest first, calling `mtime` once per file. A file it can't date counts as the
 /// Unix epoch; files with the same time keep their order.
 fn sort_newest_first(paths: &mut [PathBuf], mut mtime: impl FnMut(&Path) -> Option<SystemTime>) {
@@ -152,7 +287,7 @@ fn sort_newest_first(paths: &mut [PathBuf], mut mtime: impl FnMut(&Path) -> Opti
 pub fn run(_verbose: u8) -> Result<()> {
     let provider = ClaudeProvider;
     let sessions = provider
-        .discover_sessions(None, Some(30))
+        .discover_sessions(None, Some(BREAKDOWN_DAYS))
         .context("Failed to discover Claude Code sessions")?;
 
     if sessions.is_empty() {
@@ -173,6 +308,9 @@ pub fn run(_verbose: u8) -> Result<()> {
     sort_newest_first(&mut session_files, |p| {
         fs::metadata(p).and_then(|m| m.modified()).ok()
     });
+
+    let breakdown = tally_breakdown(&provider, &session_files);
+    let logs_in_window = session_files.len();
 
     // Take top 10
     session_files.truncate(10);
@@ -281,6 +419,13 @@ pub fn run(_verbose: u8) -> Result<()> {
     println!(
         "{}",
         token_usage_report(&usage, usage_logs, session_files.len())
+    );
+    let saved = Tracker::new()
+        .and_then(|tracker| tracker.saved_by_program_since(days_ago_cutoff(BREAKDOWN_DAYS)))
+        .ok();
+    println!(
+        "{}",
+        breakdown_report(&breakdown, saved.as_ref(), logs_in_window)
     );
     println!("Tip: Run `rtk discover` to find missed RTK opportunities");
 
@@ -685,6 +830,167 @@ mod tests {
         let (total, rtk, _) = count_rtk_commands(&cmds);
         assert_eq!(total, 2, "chain splits into cd + rtk ls");
         assert_eq!(rtk, 1, "rtk ls is covered, cd is not");
+    }
+
+    fn log_file(lines: &[&str]) -> NamedTempFile {
+        let mut tmp = NamedTempFile::new().expect("create tempfile");
+        for line in lines {
+            writeln!(tmp, "{}", line).expect("write line");
+        }
+        tmp
+    }
+
+    #[test]
+    fn test_bash_program_skips_cd_and_rtk() {
+        assert_eq!(bash_program("cd app && cargo test"), "cargo");
+        assert_eq!(bash_program("rtk git status"), "git");
+        assert_eq!(bash_program("FOO=1 pytest -q"), "pytest");
+        assert_eq!(bash_program("cd app"), "(none)");
+        assert_eq!(bash_program(""), "(none)");
+    }
+
+    #[test]
+    fn test_tally_breakdown_sums_tools_and_programs_across_logs() {
+        let first = log_file(&[
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cd x && cargo test"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"12345678"},{"type":"tool_result","tool_use_id":"t2","content":"abcd"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","conte"#,
+        ]);
+        let second = log_file(&[
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"rtk cargo build"}},{"type":"tool_use","id":"u2","name":"Bash","input":{"command":"git log"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"1234"},{"type":"tool_result","tool_use_id":"u2","content":"12"}]}}"#,
+        ]);
+        let missing = first.path().with_extension("missing");
+
+        let breakdown = tally_breakdown(
+            &ClaudeProvider,
+            &[
+                first.path().to_path_buf(),
+                second.path().to_path_buf(),
+                missing,
+            ],
+        );
+
+        assert_eq!(breakdown.logs_read, 2);
+        assert_eq!(breakdown.unparsed_lines, 1);
+        assert_eq!(
+            breakdown.by_tool["Bash"],
+            ToolTally {
+                calls: 3,
+                bytes: 14
+            }
+        );
+        assert_eq!(breakdown.by_tool["Read"], ToolTally { calls: 1, bytes: 4 });
+        assert_eq!(
+            breakdown.by_program["cargo"],
+            ToolTally {
+                calls: 2,
+                bytes: 12
+            }
+        );
+        assert_eq!(
+            breakdown.by_program["git"],
+            ToolTally { calls: 1, bytes: 2 }
+        );
+    }
+
+    fn sample_breakdown() -> Breakdown {
+        let mut breakdown = Breakdown {
+            logs_read: 2,
+            ..Breakdown::default()
+        };
+        breakdown.by_tool.insert(
+            "Bash".into(),
+            ToolTally {
+                calls: 3,
+                bytes: 3000,
+            },
+        );
+        breakdown.by_tool.insert(
+            "Read".into(),
+            ToolTally {
+                calls: 1,
+                bytes: 1000,
+            },
+        );
+        breakdown.by_program.insert(
+            "cargo".into(),
+            ToolTally {
+                calls: 2,
+                bytes: 2000,
+            },
+        );
+        breakdown.by_program.insert(
+            "git".into(),
+            ToolTally {
+                calls: 1,
+                bytes: 1000,
+            },
+        );
+        breakdown
+    }
+
+    #[test]
+    fn test_breakdown_report_ranks_tools_and_programs_with_savings() {
+        let saved = HashMap::from([("cargo".to_string(), 5000), ("make".to_string(), 9)]);
+        let report = breakdown_report(&sample_breakdown(), Some(&saved), 3);
+        let lines: Vec<&str> = report.lines().collect();
+
+        assert_eq!(
+            lines[0],
+            "Tool output by tool, last 30 days (2 of 3 sessions):"
+        );
+        assert!(lines[2].starts_with("  Bash ") && lines[2].ends_with("750    75%"));
+        assert!(lines[3].starts_with("  Read ") && lines[3].ends_with("250    25%"));
+        assert_eq!(lines[4], "Bash output by program:");
+        assert!(lines[6].starts_with("  cargo ") && lines[6].ends_with("500     5.0K"));
+        assert!(lines[7].starts_with("  git ") && lines[7].ends_with("250        0"));
+        assert!(report.contains("bytes / 4"));
+        assert!(report.contains("RTK's own record for the same days"));
+        assert!(!report.contains("could not be read"));
+    }
+
+    #[test]
+    fn test_breakdown_report_without_tracking_database() {
+        let report = breakdown_report(&sample_breakdown(), None, 2);
+        assert!(
+            report
+                .lines()
+                .any(|l| l.starts_with("  cargo ") && l.ends_with(" -"))
+        );
+        assert!(report.contains("Saved is blank: RTK's tracking database could not be read."));
+    }
+
+    #[test]
+    fn test_breakdown_report_counts_hidden_tools_and_unread_lines() {
+        let mut breakdown = Breakdown {
+            unparsed_lines: 4,
+            ..Breakdown::default()
+        };
+        for n in 0..12 {
+            breakdown.by_tool.insert(
+                format!("mcp__t{n:02}"),
+                ToolTally {
+                    calls: 1,
+                    bytes: 100 + n,
+                },
+            );
+        }
+        let report = breakdown_report(&breakdown, None, 1);
+        assert!(report.contains("\n  (2 more tools)"));
+        assert!(!report.contains("Bash output by program"));
+        assert!(report.contains("could not be read, so are not counted: 4"));
+        // Ties and order: largest first, so the two smallest are the hidden ones.
+        assert!(report.contains("mcp__t11") && !report.contains("mcp__t00 "));
+    }
+
+    #[test]
+    fn test_breakdown_report_without_output() {
+        let report = breakdown_report(&Breakdown::default(), None, 5);
+        assert_eq!(
+            report,
+            "No tool output logged in the last 30 days (0 of 5 sessions read)."
+        );
     }
 }
 

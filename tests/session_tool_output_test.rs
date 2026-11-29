@@ -99,3 +99,36 @@ fn share_counts_every_tool_in_both_content_forms_and_sessions_without_bash() {
         "{stdout}"
     );
 }
+
+#[test]
+fn breakdown_ranks_tools_and_bash_programs_with_estimated_tokens() {
+    let claude_dir = common::tempdir();
+    write_log(
+        claude_dir.path(),
+        "session.jsonl",
+        &[
+            tool_call("b1", "Bash", json!({"command": "cd app && cargo test"})),
+            tool_result("b1", json!("x".repeat(4000))),
+            tool_call("b2", "Bash", json!({"command": "rtk git status"})),
+            tool_result("b2", json!("x".repeat(400))),
+            tool_call("r1", "Read", json!({"file_path": "/tmp/foo"})),
+            tool_result("r1", json!("x".repeat(1600))),
+        ],
+    );
+
+    let stdout = rtk_session(claude_dir.path());
+    let lines: Vec<&str> = stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "Tool output by tool, last 30 days (1 of 1 sessions):")
+        .unwrap_or_else(|| panic!("no tool table: {stdout}"));
+    let row = |i: usize| lines[at + i].split_whitespace().collect::<Vec<_>>();
+
+    assert_eq!(row(2), ["Bash", "2", "1.1K", "73%"], "{stdout}");
+    assert_eq!(row(3), ["Read", "1", "400", "27%"], "{stdout}");
+    assert_eq!(lines[at + 4], "Bash output by program:", "{stdout}");
+    // The fresh tracking database has no savings, so each program saved 0.
+    assert_eq!(row(6), ["cargo", "1", "1.0K", "0"], "{stdout}");
+    assert_eq!(row(7), ["git", "1", "100", "0"], "{stdout}");
+    assert!(stdout.contains("estimated as text bytes / 4"), "{stdout}");
+}

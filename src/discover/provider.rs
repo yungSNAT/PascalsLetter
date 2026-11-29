@@ -2,7 +2,7 @@
 
 use crate::hooks::init::resolve_claude_dir;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -438,10 +438,55 @@ impl SessionProvider for ClaudeProvider {
     }
 
     fn tool_output_bytes(&self, path: &Path) -> Result<ToolOutputBytes> {
+        let (names, results, unparsed_lines) = Self::read_tool_results(path)?;
+        Ok(ToolOutputBytes {
+            bash: results
+                .iter()
+                .filter(|(id, _)| names.get(*id).is_some_and(|name| name == "Bash"))
+                .map(|(_, len)| len)
+                .sum(),
+            all: results.values().sum(),
+            unparsed_lines,
+        })
+    }
+}
+
+/// Calls and text bytes of one tool's results in a session log.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct ToolTally {
+    pub calls: usize,
+    pub bytes: usize,
+}
+
+/// Name of the tally for results whose `tool_use` block is not in the log.
+pub const UNNAMED_TOOL: &str = "(unnamed)";
+
+impl ClaudeProvider {
+    /// Tool results in a session log by tool name, Bash, MCP and subagent
+    /// tools alike, with the count of lines that could not be read. A result
+    /// whose call is not in the log counts under [`UNNAMED_TOOL`].
+    pub fn tool_output_by_tool(&self, path: &Path) -> Result<(HashMap<String, ToolTally>, usize)> {
+        let (names, results, unparsed_lines) = Self::read_tool_results(path)?;
+        let mut by_tool: HashMap<String, ToolTally> = HashMap::new();
+        for (id, bytes) in results {
+            let name = names.get(&id).map_or(UNNAMED_TOOL, String::as_str);
+            let tally = by_tool.entry(name.to_string()).or_default();
+            tally.calls += 1;
+            tally.bytes += bytes;
+        }
+        Ok((by_tool, unparsed_lines))
+    }
+
+    /// The tool calls in a session log (`tool_use_id` to tool name), the text bytes
+    /// of each result (a result repeated under one id counts once) and the number of
+    /// lines that mention a call or result but could not be read.
+    fn read_tool_results(
+        path: &Path,
+    ) -> Result<(HashMap<String, String>, HashMap<String, usize>, usize)> {
         let file =
             fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 
-        let mut bash_ids: HashSet<String> = HashSet::new();
+        let mut names: HashMap<String, String> = HashMap::new();
         let mut results: HashMap<String, usize> = HashMap::new(); // tool_use_id to text bytes
         let mut unparsed_lines = 0;
 
@@ -471,11 +516,12 @@ impl SessionProvider for ClaudeProvider {
 
             for block in content {
                 match block.get("type").and_then(|t| t.as_str()) {
-                    Some("tool_use")
-                        if block.get("name").and_then(|n| n.as_str()) == Some("Bash") =>
-                    {
-                        if let Some(id) = block.get("id").and_then(|i| i.as_str()) {
-                            bash_ids.insert(id.to_string());
+                    Some("tool_use") => {
+                        if let (Some(id), Some(name)) = (
+                            block.get("id").and_then(|i| i.as_str()),
+                            block.get("name").and_then(|n| n.as_str()),
+                        ) {
+                            names.insert(id.to_string(), name.to_string());
                         }
                     }
                     Some("tool_result") => {
@@ -488,15 +534,7 @@ impl SessionProvider for ClaudeProvider {
             }
         }
 
-        Ok(ToolOutputBytes {
-            bash: results
-                .iter()
-                .filter(|(id, _)| bash_ids.contains(*id))
-                .map(|(_, len)| len)
-                .sum(),
-            all: results.values().sum(),
-            unparsed_lines,
-        })
+        Ok((names, results, unparsed_lines))
     }
 }
 
@@ -937,6 +975,35 @@ mod tests {
                 all: 3,
                 unparsed_lines: 1
             }
+        );
+    }
+
+    #[test]
+    fn test_tool_output_by_tool_tallies_each_tool() {
+        let jsonl = make_jsonl(&[
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a"}}]}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"b"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"abc"},{"type":"tool_result","tool_use_id":"t2","content":"defg"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"text","text":"hi"}]}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"zz"}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","conte"#,
+        ]);
+
+        let (by_tool, unparsed) = ClaudeProvider.tool_output_by_tool(jsonl.path()).unwrap();
+        assert_eq!(unparsed, 1);
+        assert_eq!(by_tool.len(), 3);
+        assert_eq!(by_tool["Bash"], ToolTally { calls: 1, bytes: 3 });
+        assert_eq!(by_tool["Read"], ToolTally { calls: 2, bytes: 6 });
+        assert_eq!(by_tool[UNNAMED_TOOL], ToolTally { calls: 1, bytes: 2 });
+    }
+
+    #[test]
+    fn test_tool_output_by_tool_reports_a_missing_log() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            ClaudeProvider
+                .tool_output_by_tool(&dir.path().join("missing.jsonl"))
+                .is_err()
         );
     }
 }
