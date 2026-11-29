@@ -1081,6 +1081,14 @@ mod tests {
             "cat"
         );
         assert_eq!(program("cat a | grep x && cat a"), "cat");
+        // The hook collapses line continuations before it splits: it runs
+        // `rtk read a && rtk git status`.
+        assert_eq!(program("cat a \\\n&& git status"), "read");
+        // Bash and the hook delete the `\<NL>` inside `&&`, so the hook reads
+        // `cd x && cat a` and runs `cd x && rtk read a`.
+        assert_eq!(program("cd x &\\\n& cat a"), "read");
+        // Inside single quotes a `\<NL>` is no continuation: one part, as typed.
+        assert_eq!(program("echo 'x \\\n&& cat a'"), "echo");
     }
 
     #[test]
