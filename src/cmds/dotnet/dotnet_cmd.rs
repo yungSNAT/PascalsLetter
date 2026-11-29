@@ -203,7 +203,9 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
             let reported_trx_paths = find_reported_trx_paths(&raw);
             let summary = merge_test_summary_from_trx(
                 merged_summary,
-                trx_results_dir.as_deref(),
+                trx_results_dir
+                    .as_deref()
+                    .map(|dir| (dir, cleanup_trx_results_dir)),
                 dotnet_trx::find_recent_trx_in_testresults(),
                 &reported_trx_paths,
                 command_started_at,
@@ -499,20 +501,18 @@ fn cleanup_temp_dir(path: &Path) {
 
 fn merge_test_summary_from_trx(
     mut summary: binlog::TestSummary,
-    trx_results_dir: Option<&Path>,
+    trx_results_dir: Option<(&Path, bool)>,
     fallback_trx_path: Option<PathBuf>,
     reported_trx_paths: &[PathBuf],
     command_started_at: SystemTime,
 ) -> binlog::TestSummary {
-    let mut trx_summary = None;
-
-    if let Some(dir) = trx_results_dir.filter(|path| path.exists()) {
-        trx_summary = dotnet_trx::parse_trx_files_in_dir_since(dir, Some(command_started_at));
-
-        if trx_summary.is_none() {
-            trx_summary = dotnet_trx::parse_trx_files_in_dir(dir);
+    let mut trx_summary = trx_results_dir.and_then(|(dir, isolated)| {
+        if isolated {
+            dotnet_trx::parse_trx_files_in_dir(dir)
+        } else {
+            dotnet_trx::parse_trx_files_in_dir_since(dir, Some(command_started_at))
         }
-    }
+    });
 
     if trx_summary.is_none() {
         trx_summary = parse_reported_trx_files(reported_trx_paths, command_started_at);
@@ -3171,7 +3171,7 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
             SystemTime::now(),
@@ -3191,7 +3191,7 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(&missing_primary),
+            Some((&missing_primary, false)),
             Some(fallback.clone()),
             &[],
             UNIX_EPOCH,
@@ -3209,7 +3209,7 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(&missing),
+            Some((&missing, false)),
             None,
             &[],
             SystemTime::now(),
@@ -3236,7 +3236,7 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(&missing_primary),
+            Some((&missing_primary, false)),
             Some(fallback.clone()),
             &[],
             command_started_at,
@@ -3335,7 +3335,7 @@ mod tests {
 
         let merged = merge_test_summary_from_trx(
             existing,
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
             SystemTime::now(),
@@ -3363,7 +3363,7 @@ mod tests {
 
         let merged = merge_test_summary_from_trx(
             existing,
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
             SystemTime::now(),
@@ -3393,7 +3393,7 @@ mod tests {
 
         let merged = merge_test_summary_from_trx(
             existing,
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
             SystemTime::now(),

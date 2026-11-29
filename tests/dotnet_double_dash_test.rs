@@ -549,3 +549,63 @@ fn dotnet_test_owned_results_directory_is_cleaned_up_control() {
         results_dir.display()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn dotnet_test_reports_only_current_results_in_a_shared_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    pin_classic_runner(dir.path());
+    let path_with_stub = install_dotnet_stub(
+        dir.path(),
+        r#"
+set -eu
+while [ "$1" != --results-directory ]; do shift; done
+case "$2" in
+  mixed)
+    now=$(date -u '+%Y-%m-%dT%H:%M:%S.999999999Z')
+    printf '%s\n' "<TestRun><Times start=\"$now\" finish=\"$now\"/><ResultSummary><Counters total=\"3\" executed=\"3\" passed=\"3\" failed=\"0\"/></ResultSummary></TestRun>" > mixed/current.trx
+    TZ=UTC touch -t "$TRX_FILESYSTEM_TICK" mixed/current.trx
+    printf 'Results File: %s/mixed/current.trx\n' "$PWD"
+    ;;
+  stale) ;;
+  *) exit 91 ;;
+esac
+for i in 1 2 3 4 5 6 7 8; do
+  printf '%s\n' 'Synthetic dotnet test report check with no console counters'
+done
+"#,
+    );
+    let tick = jiff::Timestamp::now().strftime("%Y%m%d%H%M.%S").to_string();
+    for (case, expected) in [
+        ("mixed", " 3 tests passed,"),
+        ("stale", "counts unavailable"),
+    ] {
+        let results = dir.path().join(case);
+        std::fs::create_dir(&results).expect("create shared results directory");
+        let old = results.join("old.trx");
+        std::fs::write(
+            &old,
+            r#"<TestRun><Times start="2000-01-01T00:00:00Z" finish="2000-01-01T00:00:01Z"/><ResultSummary><Counters total="9" executed="9" passed="9" failed="0"/></ResultSummary></TestRun>"#,
+        )
+        .expect("write previous report");
+        std::fs::File::options()
+            .write(true)
+            .open(old)
+            .expect("open previous report")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .expect("set previous report time");
+        let output = common::rtk_command()
+            .env("PATH", &path_with_stub)
+            .env("TRX_FILESYSTEM_TICK", &tick)
+            .current_dir(dir.path())
+            .args(["dotnet", "test", "--results-directory", case])
+            .output()
+            .expect("run dotnet test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(expected),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

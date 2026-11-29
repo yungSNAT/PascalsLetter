@@ -4,6 +4,8 @@ use crate::binlog::{FailedTest, TestSummary};
 use jiff::Timestamp;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -89,10 +91,17 @@ fn format_duration_between(start_dt: Timestamp, finish_dt: Timestamp) -> Option<
 }
 
 fn parse_trx_time_bounds(content: &str) -> Option<(Timestamp, Timestamp)> {
-    let mut reader = xml_reader(content);
+    read_trx_time_bounds(content.as_bytes())
+}
+
+fn read_trx_time_bounds(content: impl BufRead) -> Option<(Timestamp, Timestamp)> {
+    let mut reader = Reader::from_reader(content);
+    reader.config_mut().allow_dangling_amp = true;
+    let mut buffer = Vec::new();
 
     loop {
-        match reader.read_event() {
+        buffer.clear();
+        match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 if e.local_name().as_ref() != "Times" {
                     continue;
@@ -111,6 +120,19 @@ fn parse_trx_time_bounds(content: &str) -> Option<(Timestamp, Timestamp)> {
     }
 
     None
+}
+
+fn read_trx_with_coarse_mtime(path: &Path, cutoff: Timestamp) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let (start, finish) = read_trx_time_bounds(BufReader::new(&mut file))?;
+    if start < cutoff || finish < start {
+        return None;
+    }
+
+    file.rewind().ok()?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
 }
 
 /// Parse TRX (Visual Studio Test Results) file to extract test summary.
@@ -151,22 +173,38 @@ pub fn parse_trx_files_in_dir_since(dir: &Path, since: Option<SystemTime>) -> Op
             continue;
         }
 
-        if let Some(since) = since {
-            let modified = match entry.metadata().ok().and_then(|m| m.modified().ok()) {
-                Some(modified) => modified,
-                None => continue,
+        let coarse_cutoff = if let Some(since) = since {
+            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()) else {
+                continue;
             };
             if modified < since {
-                continue;
+                let Ok(cutoff) = Timestamp::try_from(since) else {
+                    continue;
+                };
+                Some(cutoff)
+            } else {
+                None
             }
-        }
-
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(_) => continue,
+        } else {
+            None
         };
 
-        if let Some((start, finish)) = parse_trx_time_bounds(&content) {
+        // A filesystem may round down mtime even for a report from this run.
+        let content = match coarse_cutoff {
+            Some(cutoff) => read_trx_with_coarse_mtime(&path, cutoff),
+            None => std::fs::read_to_string(&path).ok(),
+        };
+        let Some(content) = content else {
+            continue;
+        };
+
+        let bounds = parse_trx_time_bounds(&content);
+        if let Some(cutoff) = coarse_cutoff
+            && !bounds.is_some_and(|(start, finish)| start >= cutoff && finish >= start)
+        {
+            continue;
+        }
+        if let Some((start, finish)) = bounds {
             min_start = Some(min_start.map_or(start, |prev| prev.min(start)));
             max_finish = Some(max_finish.map_or(finish, |prev| prev.max(finish)));
         }
