@@ -480,6 +480,25 @@ fn git_branch_user_shaped_output_prints_as_git() {
     }
 }
 
+/// git takes any unambiguous prefix of a long option, so `--form`, `--so` and
+/// `--colu` shape the output just as the full names do. A separate value
+/// (`--form %(refname)`) belongs to the option, not a new branch name: before,
+/// it sent the listing down the branch-creation path, which prints `ok`.
+#[test]
+fn git_branch_abbreviated_shaping_options_print_as_git() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "zeta"]);
+    for args in [
+        &["branch", "--form=%(refname)"][..],
+        &["branch", "--form", "%(refname)"],
+        &["branch", "--so=-refname"],
+        &["branch", "--so", "-refname"],
+        &["branch", "--list", "--colu=always"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
 #[test]
 fn git_branch_raw_listing_kept_by_the_guard_gains_no_blank_line() {
     // The compact view (`* main` plus a remote-only section) is longer than
