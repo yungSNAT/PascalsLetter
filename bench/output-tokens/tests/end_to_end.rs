@@ -38,7 +38,7 @@ const FAKE_RTK: &str = r#"#!/bin/sh
 case "$1" in
   --version) echo "rtk 0.0.0-test" ;;
   rewrite)
-    [ "$2" = "cat notes.txt" ] || exit 1
+    [ "$2" = "--" ] && [ "$3" = "cat notes.txt" ] || exit 1
     printf 'rtk read notes.txt'
     exit 3 ;;
   read) echo "$HOME" > "$HOME/ran"; echo "short"; exit 4 ;;

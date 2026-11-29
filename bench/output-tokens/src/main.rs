@@ -872,7 +872,7 @@ fn run_side(
             first.extend_from_slice(repo_first);
             // nosemgrep: dynamic-command-execution -- a benchmark, not rtk: asks the rtk build under test (--rtk) for its rewrite
             let mut ask = Command::new(bin);
-            ask.args(["rewrite", &command.run])
+            ask.args(["rewrite", "--", &command.run])
                 .current_dir(dir)
                 .stdin(Stdio::null());
             side_env(&mut ask, &home, &first)?;
