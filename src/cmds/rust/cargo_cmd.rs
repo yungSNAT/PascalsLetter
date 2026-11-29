@@ -635,8 +635,12 @@ fn filter_cargo_install(output: &str) -> String {
         let trimmed = line.trim_start();
 
         // Strip noise: dep compilation, downloading, locking, etc.
-        if trimmed.starts_with("Compiling") {
-            compiled += 1;
+        // cargo names the crate it installs (`Installing <crate> <version>`) before compiling
+        // it, so that crate's own `Compiling` line is not a dependency.
+        if let Some(rest) = trimmed.strip_prefix("Compiling") {
+            if rest.split_whitespace().next() != Some(installed_crate.as_str()) {
+                compiled += 1;
+            }
             continue;
         }
         if trimmed.starts_with("Downloading")
