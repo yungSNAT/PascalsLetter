@@ -1488,13 +1488,8 @@ fn filter_s3_transfer(output: &str) -> FilterResult {
         ));
     }
 
-    // Include error lines verbatim
-    for error in errors.iter().take(10) {
-        result_lines.push(error.clone());
-    }
-    if errors.len() > 10 {
-        result_lines.push(format!("... +{} more errors", errors.len() - 10));
-    }
+    // Every error line, verbatim: each names a file that did not transfer.
+    result_lines.extend(errors);
 
     if result_lines.is_empty() {
         return FilterResult::new(output.to_string());
