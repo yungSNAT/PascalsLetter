@@ -838,7 +838,12 @@ fn tool_name(word: &str) -> &str {
 /// `/usr/bin/git diff` all read `git`. Transcript commands and tracked rows
 /// group on it; a line with no program reads as empty.
 pub fn program_name(cmd: &str) -> String {
-    let words: Vec<String> = stored_words(cmd)
+    program_in_words(stored_words(cmd))
+}
+
+/// [`program_name`] for a command already split into words.
+pub fn program_in_words(words: Vec<String>) -> String {
+    let words: Vec<String> = words
         .into_iter()
         .skip_while(|word| is_assignment(word))
         .collect();

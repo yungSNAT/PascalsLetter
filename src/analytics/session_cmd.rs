@@ -1,12 +1,16 @@
 //! Compares RTK-routed vs raw commands in a coding session.
 
-use crate::core::tracking::{Tracker, program_name};
+use crate::core::tracking::{Tracker, program_in_words};
 use crate::core::utils::{days_ago_cutoff, format_tokens};
 use crate::discover::is_already_rtk;
+use crate::discover::lexer::{shell_split, split_for_permissions};
 use crate::discover::provider::{
     ClaudeProvider, ExtractedCommand, SessionProvider, TokenUsage, ToolOutputBytes, ToolTally,
+    UNNAMED_TOOL,
 };
-use crate::discover::registry::{Classification, classify_command, split_command_chain};
+use crate::discover::registry::{
+    Classification, classify_command, rewrite_command, split_command_chain,
+};
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -146,11 +150,21 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 }
 
 /// The program a Bash call's output is credited to: the first part of its
-/// chain that runs something other than `cd`, so `cd app && cargo test` is cargo.
+/// chain, across lines and subshells, that runs something other than `cd`, so
+/// `cd app && cargo test` is cargo. A part the hook rewrites is named as RTK
+/// records it, so `cat f` is `read` (`rtk read`), the name its savings carry.
 fn bash_program(command: &str) -> String {
-    split_command_chain(command)
+    split_for_permissions(command)
         .into_iter()
-        .map(program_name)
+        .map(|part| match rewrite_command(part, &[], &[]) {
+            Some(rewritten) => {
+                let mut words = shell_split(&rewritten);
+                // From `rtk` on, past any prefix the rewrite keeps in front.
+                let rtk = words.iter().position(|w| w == "rtk").unwrap_or(0);
+                program_in_words(words.split_off(rtk))
+            }
+            None => program_in_words(shell_split(part)),
+        })
         .find(|program| !program.is_empty() && program != "cd")
         .unwrap_or_else(|| "(none)".to_string())
 }
@@ -164,36 +178,40 @@ struct Breakdown {
     unparsed_lines: usize,
 }
 
-fn tally_breakdown(provider: &ClaudeProvider, paths: &[PathBuf]) -> Breakdown {
+fn tally_breakdown(paths: &[PathBuf]) -> Breakdown {
     let mut breakdown = Breakdown::default();
     for path in paths {
-        // A log counts as read only when both passes read it, so its tools
-        // and its programs come from the same set of logs.
-        let (Ok((by_tool, unparsed_lines)), Ok(cmds)) = (
-            provider.tool_output_by_tool(path),
-            provider.extract_commands(path),
-        ) else {
+        let Ok(log) = ClaudeProvider::tool_results(path) else {
             continue;
         };
         breakdown.logs_read += 1;
-        breakdown.unparsed_lines += unparsed_lines;
-        for (tool, tally) in by_tool {
-            let total = breakdown.by_tool.entry(tool).or_default();
-            total.calls += tally.calls;
-            total.bytes += tally.bytes;
-        }
-        for cmd in cmds {
-            if let Some(bytes) = cmd.output_len {
-                let total = breakdown
-                    .by_program
-                    .entry(bash_program(&cmd.command))
-                    .or_default();
-                total.calls += 1;
-                total.bytes += bytes;
+        breakdown.unparsed_lines += log.unparsed_lines;
+        for (id, bytes) in log.bytes {
+            let tool = log.names.get(&id).map_or(UNNAMED_TOOL, String::as_str);
+            add_call(
+                breakdown.by_tool.entry(tool.to_string()).or_default(),
+                bytes,
+            );
+            if tool == "Bash" {
+                let program = log
+                    .bash_commands
+                    .get(&id)
+                    .map_or_else(|| "(none)".to_string(), |command| bash_program(command));
+                add_call(breakdown.by_program.entry(program).or_default(), bytes);
             }
         }
     }
     breakdown
+}
+
+fn add_call(tally: &mut ToolTally, bytes: usize) {
+    tally.calls += 1;
+    tally.bytes += bytes;
+}
+
+/// A table row's name, cut to fit its 28-character column.
+fn clip(name: &str) -> String {
+    name.chars().take(27).collect()
 }
 
 /// Largest first, then by name, at most `limit` rows.
@@ -234,7 +252,8 @@ fn breakdown_report(
     );
     for (tool, tally) in largest(&breakdown.by_tool, BREAKDOWN_ROWS) {
         report.push_str(&format!(
-            "\n  {tool:<28}{:>7}{:>9}{:>6.0}%",
+            "\n  {:<28}{:>7}{:>9}{:>6.0}%",
+            clip(tool),
             tally.calls,
             format_tokens(tally.bytes / 4),
             tally.bytes as f64 / all as f64 * 100.0
@@ -252,7 +271,8 @@ fn breakdown_report(
                 |saved| format_tokens(saved.get(program).copied().unwrap_or(0)),
             );
             report.push_str(&format!(
-                "\n  {program:<28}{:>7}{:>9}{saved:>9}",
+                "\n  {:<28}{:>7}{:>9}{saved:>9}",
+                clip(program),
                 tally.calls,
                 format_tokens(tally.bytes / 4),
             ));
@@ -323,7 +343,7 @@ pub fn run(_verbose: u8) -> Result<()> {
         fs::metadata(p).and_then(|m| m.modified()).ok()
     });
 
-    let breakdown = tally_breakdown(&provider, &session_files);
+    let breakdown = tally_breakdown(&session_files);
     let logs_in_window = session_files.len();
 
     // Take top 10
@@ -449,6 +469,7 @@ pub fn run(_verbose: u8) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tracking::program_name;
     use crate::discover::provider::ExtractedCommand;
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -899,7 +920,7 @@ mod tests {
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":[{"type":"text","text":"abcdef"},{"type":"text","text":"gh"}]},{"type":"tool_result","tool_use_id":"a2","content":"xyz"}]}}"#,
         ]);
 
-        let breakdown = tally_breakdown(&ClaudeProvider, &[log.path().to_path_buf()]);
+        let breakdown = tally_breakdown(&[log.path().to_path_buf()]);
 
         assert_eq!(
             breakdown.by_tool["Bash"],
@@ -960,14 +981,11 @@ mod tests {
         ]);
         let missing = first.path().with_extension("missing");
 
-        let breakdown = tally_breakdown(
-            &ClaudeProvider,
-            &[
-                first.path().to_path_buf(),
-                second.path().to_path_buf(),
-                missing,
-            ],
-        );
+        let breakdown = tally_breakdown(&[
+            first.path().to_path_buf(),
+            second.path().to_path_buf(),
+            missing,
+        ]);
 
         assert_eq!(breakdown.logs_read, 2);
         assert_eq!(breakdown.unparsed_lines, 1);

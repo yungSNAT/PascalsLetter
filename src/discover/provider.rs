@@ -438,7 +438,7 @@ impl SessionProvider for ClaudeProvider {
     }
 
     fn tool_output_bytes(&self, path: &Path) -> Result<ToolOutputBytes> {
-        let log = Self::read_tool_results(path)?;
+        let log = Self::tool_results(path)?;
         Ok(ToolOutputBytes {
             bash: log
                 .bytes
@@ -460,39 +460,30 @@ pub struct ToolTally {
 }
 
 /// Tool calls and results read from a session log.
-struct ToolResults {
+pub struct ToolResults {
     /// `tool_use_id` to tool name.
-    names: HashMap<String, String>,
+    pub names: HashMap<String, String>,
+    /// `tool_use_id` to the command of a Bash call that logged one.
+    pub bash_commands: HashMap<String, String>,
     /// `tool_use_id` to text bytes; a result repeated under one id counts once.
-    bytes: HashMap<String, usize>,
+    pub bytes: HashMap<String, usize>,
     /// Lines that mention a call or result but could not be read.
-    unparsed_lines: usize,
+    pub unparsed_lines: usize,
 }
 
 /// Name of the tally for results whose `tool_use` block is not in the log.
 pub const UNNAMED_TOOL: &str = "(unnamed)";
 
 impl ClaudeProvider {
-    /// Tool results in a session log by tool name, Bash, MCP and subagent
-    /// tools alike, with the count of lines that could not be read. A result
-    /// whose call is not in the log counts under [`UNNAMED_TOOL`].
-    pub fn tool_output_by_tool(&self, path: &Path) -> Result<(HashMap<String, ToolTally>, usize)> {
-        let log = Self::read_tool_results(path)?;
-        let mut by_tool: HashMap<String, ToolTally> = HashMap::new();
-        for (id, bytes) in log.bytes {
-            let name = log.names.get(&id).map_or(UNNAMED_TOOL, String::as_str);
-            let tally = by_tool.entry(name.to_string()).or_default();
-            tally.calls += 1;
-            tally.bytes += bytes;
-        }
-        Ok((by_tool, log.unparsed_lines))
-    }
-
-    fn read_tool_results(path: &Path) -> Result<ToolResults> {
+    /// Tool calls and the text bytes of their results in a session log, Bash,
+    /// MCP and subagent tools alike, with the count of lines that could not be
+    /// read. A result whose call is not in the log has no name.
+    pub fn tool_results(path: &Path) -> Result<ToolResults> {
         let file =
             fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 
         let mut names: HashMap<String, String> = HashMap::new();
+        let mut bash_commands: HashMap<String, String> = HashMap::new();
         let mut results: HashMap<String, usize> = HashMap::new(); // tool_use_id to text bytes
         let mut unparsed_lines = 0;
 
@@ -528,6 +519,12 @@ impl ClaudeProvider {
                             block.get("name").and_then(|n| n.as_str()),
                         ) {
                             names.insert(id.to_string(), name.to_string());
+                            if name == "Bash"
+                                && let Some(command) =
+                                    block.pointer("/input/command").and_then(|c| c.as_str())
+                            {
+                                bash_commands.insert(id.to_string(), command.to_string());
+                            }
                         }
                     }
                     Some("tool_result") => {
@@ -542,6 +539,7 @@ impl ClaudeProvider {
 
         Ok(ToolResults {
             names,
+            bash_commands,
             bytes: results,
             unparsed_lines,
         })
@@ -989,32 +987,39 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_output_by_tool_tallies_each_tool() {
+    fn test_tool_results_reads_every_call_and_result() {
         let jsonl = make_jsonl(&[
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"a"}}]}}"#,
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"t3","name":"Read","input":{"file_path":"b"}}]}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"t3","name":"Bash","input":{}}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"abc"},{"type":"tool_result","tool_use_id":"t2","content":"defg"}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"text","text":"hi"}]}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"zz"}]}}"#,
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","conte"#,
         ]);
 
-        let (by_tool, unparsed) = ClaudeProvider.tool_output_by_tool(jsonl.path()).unwrap();
-        assert_eq!(unparsed, 1);
-        assert_eq!(by_tool.len(), 3);
-        assert_eq!(by_tool["Bash"], ToolTally { calls: 1, bytes: 3 });
-        assert_eq!(by_tool["Read"], ToolTally { calls: 2, bytes: 6 });
-        assert_eq!(by_tool[UNNAMED_TOOL], ToolTally { calls: 1, bytes: 2 });
+        let log = ClaudeProvider::tool_results(jsonl.path()).unwrap();
+        assert_eq!(log.unparsed_lines, 1);
+        assert_eq!(log.names.len(), 3);
+        assert_eq!(log.names["t2"], "Read");
+        assert_eq!(
+            log.bash_commands,
+            HashMap::from([("t1".to_string(), "ls".to_string())])
+        );
+        assert_eq!(
+            log.bytes,
+            HashMap::from([
+                ("t1".to_string(), 3),
+                ("t2".to_string(), 4),
+                ("t3".to_string(), 2),
+                ("t9".to_string(), 2),
+            ])
+        );
     }
 
     #[test]
-    fn test_tool_output_by_tool_reports_a_missing_log() {
+    fn test_tool_results_reports_a_missing_log() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(
-            ClaudeProvider
-                .tool_output_by_tool(&dir.path().join("missing.jsonl"))
-                .is_err()
-        );
+        assert!(ClaudeProvider::tool_results(&dir.path().join("missing.jsonl")).is_err());
     }
 }
 
