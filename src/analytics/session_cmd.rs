@@ -156,6 +156,8 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 fn bash_program(command: &str) -> String {
     split_for_permissions(command)
         .into_iter()
+        // A comment line is a part of its own, kept as text.
+        .filter(|part| !part.trim_start().starts_with('#'))
         .map(|part| match rewrite_command(part, &[], &[]) {
             Some(rewritten) => {
                 let mut words = shell_split(&rewritten);
@@ -165,8 +167,7 @@ fn bash_program(command: &str) -> String {
             }
             None => program_in_words(shell_split(part)),
         })
-        // A part can be a comment line, which the split keeps as text.
-        .find(|program| !program.is_empty() && program != "cd" && !program.starts_with('#'))
+        .find(|program| !program.is_empty() && program != "cd")
         .unwrap_or_else(|| "(none)".to_string())
 }
 
