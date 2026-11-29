@@ -216,6 +216,12 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     if s.pending_count > 0 {
         result.push_str(&format!(", {} pending", s.pending_count));
     }
+    if s.errors_outside_of_examples_count > 0 {
+        result.push_str(&format!(
+            ", {} errors outside of examples",
+            s.errors_outside_of_examples_count
+        ));
+    }
     result.push_str(&format!(" ({:.2}s)\n", s.duration));
 
     let failures: Vec<&RspecExample> = rspec

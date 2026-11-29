@@ -94,6 +94,9 @@ pub(crate) fn filter_phpunit_output(output: &str) -> String {
 
     if failures.is_empty() {
         let counts = parse_counts(output);
+        if counts.failures + counts.errors > 0 {
+            return build_phpunit_summary(output, &failures);
+        }
         if counts.tests > 0 {
             return format!(
                 "PHPUnit: {} tests, {} assertions",
@@ -130,10 +133,18 @@ fn build_phpunit_summary(output: &str, failures: &[Vec<String>]) -> String {
 
     // PHPUnit separates failures (assertion mismatches) from errors (thrown
     // exceptions); report them distinctly rather than lumping under "failures".
-    let mut result = format!(
-        "PHPUnit: {} tests, {} assertions, {} failures",
-        counts.tests, counts.assertions, counts.failures
-    );
+    // Output cut off before the `Tests:` footer has no counts to report.
+    let mut result = if counts.tests == 0 {
+        format!(
+            "PHPUnit: {} failures listed, no summary line",
+            failures.len()
+        )
+    } else {
+        format!(
+            "PHPUnit: {} tests, {} assertions, {} failures",
+            counts.tests, counts.assertions, counts.failures
+        )
+    };
     if counts.errors > 0 {
         result.push_str(&format!(", {} errors", counts.errors));
     }

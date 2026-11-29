@@ -38,7 +38,11 @@ fn test_summary_counts_results_and_limits_failure_details() {
         .iter()
         .position(|line| *line == "   Failures:")
         .expect("a failures section");
-    assert!(lines[failures + 1..].len() <= 5, "{summary}");
+    let entries = lines[failures + 1..]
+        .iter()
+        .filter(|line| line.starts_with("   •"));
+    assert!(entries.count() <= 5, "{summary}");
+    assert_eq!(lines.last(), Some(&"   ... +1 more"), "{summary}");
     for shown in ["[x] first failure", "FAIL second case", "[x] third failure"] {
         assert!(
             lines.contains(&format!("   • {shown}").as_str()),

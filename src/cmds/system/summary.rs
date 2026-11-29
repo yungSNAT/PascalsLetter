@@ -147,10 +147,12 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
             }
         }
         if lower.contains("failed") || lower.contains("[x]") || lower.contains("fail") {
-            if let Some(n) = extract_number(&lower, "failed") {
-                failed = n;
+            // A later "0 failed" (another crate, another suite) must not erase a count.
+            let count = extract_number(&lower, "failed");
+            if let Some(n) = count {
+                failed = failed.max(n);
             }
-            if !line.contains("0 failed") {
+            if count != Some(0) {
                 failures.push(line.to_string());
             }
         }
@@ -174,6 +176,9 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
         result.push("   Failures:".to_string());
         for f in failures.iter().take(5) {
             result.push(format!("   • {}", truncate(f, 70)));
+        }
+        if failures.len() > 5 {
+            result.push(format!("   ... +{} more", failures.len() - 5));
         }
     }
 }
