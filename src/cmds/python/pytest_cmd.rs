@@ -153,6 +153,7 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
                 failures.push(current_failure.join("\n"));
                 current_failure.clear();
             }
+            titles = block_titles(&failures);
             continue;
         } else if PYTEST_SUMMARY_RE.is_match(trimmed) {
             summary_line = trimmed.to_string();
