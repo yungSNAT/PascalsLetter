@@ -2479,6 +2479,16 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_s3_transfer_says_how_many_errors_it_leaves_out() {
+        let output: String = (1..=12)
+            .map(|i| format!("error: failed to upload file{i}.txt\n"))
+            .collect();
+        let result = filter_s3_transfer(&output);
+        assert_eq!(result.text.lines().count(), 11, "{}", result.text);
+        assert_eq!(result.text.lines().last(), Some("... +2 more errors"));
+    }
+
+    #[test]
     fn test_filter_s3_transfer_with_operations() {
         let output = "\
 upload: file1.txt to s3://bucket/file1.txt

@@ -38,11 +38,9 @@ fn pods_fixture() -> Value {
 #[test]
 fn kubectl_pods_summary_counts_phases_and_issues() {
     let out = format_kubectl_pods(&pods_fixture());
-    // The running count is printed without a label today, so the header is
-    // checked piece by piece rather than pinned.
     let header = out.lines().next().unwrap_or_default();
     assert!(header.starts_with("5 pods: "), "unexpected header: {out}");
-    for part in ["1 pending", "2 [x]", "2 restarts"] {
+    for part in ["1 running", "1 pending", "2 [x]", "2 restarts"] {
         assert!(header.contains(part), "unexpected header: {out}");
     }
     assert!(out.contains("[warn] Issues:\n"), "{out}");

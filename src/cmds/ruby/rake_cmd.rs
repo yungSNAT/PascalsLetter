@@ -304,6 +304,8 @@ Expected: true
         assert!(result.contains("1 failures"));
         assert!(result.contains("test_that_fails"));
         assert!(result.contains("Expected: true"));
+        // Minitest numbers each block itself; a second number reads "1. 1) Failure:".
+        assert!(result.lines().any(|l| l == "1) Failure:"), "{result}");
     }
 
     #[test]
