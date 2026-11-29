@@ -154,26 +154,32 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 
 /// The program a Bash call's output is credited to: the first part of its
 /// chain, across lines and subshells, that runs something other than `cd`, so
-/// `cd app && cargo test` is cargo. The hook rewrites the whole command or
-/// none of it, so a part is named as RTK records it (`cat f` is `read`, for
-/// `rtk read`) only when the whole command's rewrite holds the part's; any
-/// other part is named as typed. A part whose rewrite recurs later in the
-/// whole rewrite counts as rewritten even if only the later copy was (`cat a |
-/// grep x && cat a` is read). A substitution in the program's place is named
-/// `(substitution)`. `excluded` and `prefixes` are the hook's, compiled and
-/// normalised.
+/// `cd app && cargo test` is cargo. A part is named as RTK records it (`cat f`
+/// is `read`, for `rtk read`) only when the whole command's rewrite, split the
+/// same way, has the part's own rewrite at the same position; any other part,
+/// and every part when the 2 splits differ in length, is named as typed. A
+/// substitution in the program's place is named `(substitution)`. `excluded`
+/// and `prefixes` are the hook's, compiled and normalised.
 fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
+    let blank = |text: &str| blank_substitutions(&blank_comments(text).code);
     // The hook defers an unattestable command (a substitution among them) unrewritten.
     let hooked = (!unattestable_either_reading(command, ShellDialect::Posix))
         .then(|| rewrite_command_precompiled(command, excluded, prefixes))
-        .flatten();
-    let code = blank_substitutions(&blank_comments(command).code);
-    split_for_permissions(&code)
+        .flatten()
+        .map(|whole| blank(&whole));
+    let code = blank(command);
+    let parts = split_for_permissions(&code);
+    let hooked_parts = hooked
+        .as_deref()
+        .map(split_for_permissions)
+        .filter(|hooked_parts| hooked_parts.len() == parts.len());
+    parts
         .into_iter()
-        .map(|part| {
-            let rewritten = hooked.as_deref().and_then(|whole| {
+        .enumerate()
+        .map(|(i, part)| {
+            let rewritten = hooked_parts.as_ref().and_then(|hooked_parts| {
                 rewrite_command_precompiled(part, excluded, prefixes)
-                    .filter(|rewritten| whole.contains(rewritten.as_str()))
+                    .filter(|rewritten| rewritten == hooked_parts[i])
             });
             match rewritten {
                 Some(rewritten) => {
