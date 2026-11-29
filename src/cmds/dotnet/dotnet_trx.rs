@@ -887,6 +887,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn trx_snapshot_uses_the_independently_recorded_target_after_an_alias_moves() {
+        let results = crate::core::test_isolation::tempdir();
+        let targets = crate::core::test_isolation::tempdir();
+        let original = targets.path().join("original.trx");
+        let current = targets.path().join("current.trx");
+        let revised = UNTIMED_TRX.replace('1', "2");
+        fs::write(&original, UNTIMED_TRX).unwrap();
+        fs::write(&current, &revised).unwrap();
+        let alias = results.path().join("alias.trx");
+        let dangling = results.path().join("dangling.trx");
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        std::os::unix::fs::symlink(targets.path().join("missing.trx"), &dangling).unwrap();
+        let run = TrxRun::start([results.path(), targets.path()]);
+
+        for path in [&alias, &dangling] {
+            fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink(&current, path).unwrap();
+        }
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert_eq!(run.parse_file(&alias).unwrap().passed, 1);
+        assert_eq!(run.parse_file(&dangling).unwrap().passed, 1);
+
+        fs::write(&current, revised).unwrap();
+        set_mtime(&current, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&alias).is_none());
+        assert!(run.parse_file(&dangling).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_requires_freshness_for_unobserved_targets_in_results() {
+        let results = crate::core::test_isolation::tempdir();
+        let unobserved = results.path().join("old.xml");
+        fs::write(&unobserved, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([results.path()]);
+        set_mtime(&unobserved, run.started_at - Duration::from_secs(2));
+
+        let alias = results.path().join("alias.trx");
+        std::os::unix::fs::symlink(&unobserved, &alias).unwrap();
+        assert!(run.parse_file(&alias).is_none());
+        set_mtime(&unobserved, run.started_at + Duration::from_secs(2));
+        assert_eq!(run.parse_file(&alias).unwrap().passed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn trx_snapshot_rejects_a_missing_directory_replaced_with_a_link() {
         let root = crate::core::test_isolation::tempdir();
         let target = crate::core::test_isolation::tempdir();
