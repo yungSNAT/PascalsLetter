@@ -874,6 +874,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_trx_content_keeps_counts_without_a_finish_time() {
+        let summary = parse_trx_content(
+            r#"<TestRun><Times start="2026-02-21T12:57:27Z"/><Counters total="1" passed="1"/></TestRun>"#,
+        )
+        .expect("valid TRX with an incomplete time range");
+        assert_eq!((summary.total, summary.passed), (1, 1));
+        assert!(summary.duration_text.is_none());
+    }
+
+    #[test]
     fn test_parse_trx_content_extracts_failed_tests_with_details() {
         let trx = r#"<?xml version="1.0" encoding="utf-8"?>
 <TestRun>
@@ -1035,6 +1045,17 @@ mod tests {
 
         let found = TrxRun::after(SystemTime::UNIX_EPOCH).latest_in_dir(&testresults_dir);
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn test_report_discovery_ignores_a_directory_with_a_trx_extension() {
+        let parent = crate::core::test_isolation::tempdir();
+        let report = parent.path().join("directory.trx");
+        let run = TrxRun::start([parent.path()]);
+        fs::create_dir(&report).unwrap();
+
+        assert!(run.parse_file(&report).is_none());
+        assert!(run.latest_in_dir(parent.path()).is_none());
     }
 
     #[test]
