@@ -2812,7 +2812,7 @@ error: aborting due to 2 previous errors
         let result = filter_cargo_install(output);
         assert!(result.contains("cargo install"), "got: {}", result);
         assert!(result.contains("rtk v0.11.0"), "got: {}", result);
-        assert!(result.contains("5 deps compiled"), "got: {}", result);
+        assert!(result.contains("4 deps compiled"), "got: {}", result);
         assert!(result.contains("Replaced"), "got: {}", result);
         assert!(!result.contains("Compiling"), "got: {}", result);
         assert!(!result.contains("Downloading"), "got: {}", result);
@@ -2940,6 +2940,31 @@ error: aborting due to 2 previous errors
         assert!(!result.contains("Locking"), "got: {}", result);
         assert!(!result.contains("Blocking"), "got: {}", result);
         assert!(!result.contains("Downloading"), "got: {}", result);
+    }
+
+    /// Real `cargo install --path` output (cargo 1.100.1, temporary directory
+    /// shortened): cargo names the installed crate before compiling it, so its
+    /// own `Compiling` line is not a dependency.
+    #[test]
+    fn test_filter_cargo_install_does_not_count_the_installed_crate() {
+        let output = r#"  Installing hello-install-sample v0.1.0 (/tmp/t/hello)
+    Updating crates.io index
+    Blocking waiting for file lock on package cache
+   Compiling cfg-if v1.0.5
+   Compiling hello-install-sample v0.1.0 (/tmp/t/hello)
+    Finished `release` profile [optimized] target(s) in 3.13s
+  Installing /tmp/t/root/bin/hello-install-sample
+   Installed package `hello-install-sample v0.1.0 (/tmp/t/hello)` (executable `hello-install-sample`)
+warning: be sure to add `/tmp/t/root/bin` to your PATH to be able to run the installed binaries
+"#;
+        let result = filter_cargo_install(output);
+        assert!(result.contains("1 deps compiled"), "got: {}", result);
+        assert!(
+            result.contains("hello-install-sample v0.1.0"),
+            "got: {}",
+            result
+        );
+        assert!(result.contains("to your PATH"), "got: {}", result);
     }
 
     #[test]
