@@ -165,7 +165,8 @@ fn bash_program(command: &str) -> String {
             }
             None => program_in_words(shell_split(part)),
         })
-        .find(|program| !program.is_empty() && program != "cd")
+        // A part can be a comment line, which the split keeps as text.
+        .find(|program| !program.is_empty() && program != "cd" && !program.starts_with('#'))
         .unwrap_or_else(|| "(none)".to_string())
 }
 
