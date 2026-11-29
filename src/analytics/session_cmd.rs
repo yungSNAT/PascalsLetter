@@ -9,7 +9,8 @@ use crate::discover::provider::{
     UNNAMED_TOOL,
 };
 use crate::discover::registry::{
-    Classification, classify_command, rewrite_command, split_command_chain,
+    Classification, ExcludePattern, classify_command, compile_exclude_patterns,
+    normalize_transparent_prefixes, rewrite_command_precompiled, split_command_chain,
 };
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -152,21 +153,24 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 /// The program a Bash call's output is credited to: the first part of its
 /// chain, across lines and subshells, that runs something other than `cd`, so
 /// `cd app && cargo test` is cargo. A part the hook rewrites is named as RTK
-/// records it, so `cat f` is `read` (`rtk read`), the name its savings carry.
-fn bash_program(command: &str) -> String {
+/// records it, so `cat f` is `read` (`rtk read`), the name its savings carry;
+/// `excluded` and `prefixes` are the hook's, compiled and normalised.
+fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
     split_for_permissions(command)
         .into_iter()
         // A comment line is a part of its own, kept as text.
         .filter(|part| !part.trim_start().starts_with('#'))
-        .map(|part| match rewrite_command(part, &[], &[]) {
-            Some(rewritten) => {
-                let mut words = shell_split(&rewritten);
-                // From `rtk` on, past any prefix the rewrite keeps in front.
-                let rtk = words.iter().position(|w| w == "rtk").unwrap_or(0);
-                program_in_words(words.split_off(rtk))
-            }
-            None => program_in_words(shell_split(part)),
-        })
+        .map(
+            |part| match rewrite_command_precompiled(part, excluded, prefixes) {
+                Some(rewritten) => {
+                    let mut words = shell_split(&rewritten);
+                    // From `rtk` on, past any prefix the rewrite keeps in front.
+                    let rtk = words.iter().position(|w| w == "rtk").unwrap_or(0);
+                    program_in_words(words.split_off(rtk))
+                }
+                None => program_in_words(shell_split(part)),
+            },
+        )
         .find(|program| !program.is_empty() && program != "cd")
         .unwrap_or_else(|| "(none)".to_string())
 }
@@ -182,6 +186,9 @@ struct Breakdown {
 
 fn tally_breakdown(paths: &[PathBuf]) -> Breakdown {
     let mut breakdown = Breakdown::default();
+    let (excluded, prefixes) = crate::core::config::hook_rewrite_params();
+    let excluded = compile_exclude_patterns(&excluded);
+    let prefixes = normalize_transparent_prefixes(&prefixes);
     for path in paths {
         let Ok(log) = ClaudeProvider::tool_results(path) else {
             continue;
@@ -195,10 +202,10 @@ fn tally_breakdown(paths: &[PathBuf]) -> Breakdown {
                 bytes,
             );
             if tool == "Bash" {
-                let program = log
-                    .bash_commands
-                    .get(&id)
-                    .map_or_else(|| "(none)".to_string(), |command| bash_program(command));
+                let program = log.bash_commands.get(&id).map_or_else(
+                    || "(none)".to_string(),
+                    |command| bash_program(command, &excluded, &prefixes),
+                );
                 add_call(breakdown.by_program.entry(program).or_default(), bytes);
             }
         }
@@ -473,7 +480,6 @@ mod tests {
     use super::*;
     use crate::core::tracking::program_name;
     use crate::discover::provider::ExtractedCommand;
-    use crate::discover::registry::{compile_exclude_patterns, normalize_transparent_prefixes};
     use std::io::Write;
     use tempfile::NamedTempFile;
 

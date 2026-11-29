@@ -460,15 +460,15 @@ pub struct ToolTally {
 }
 
 /// Tool calls and results read from a session log.
-pub struct ToolResults {
+pub(crate) struct ToolResults {
     /// `tool_use_id` to tool name.
-    pub names: HashMap<String, String>,
+    pub(crate) names: HashMap<String, String>,
     /// `tool_use_id` to the command of a Bash call that logged one.
-    pub bash_commands: HashMap<String, String>,
+    pub(crate) bash_commands: HashMap<String, String>,
     /// `tool_use_id` to text bytes; a result repeated under one id counts once.
-    pub bytes: HashMap<String, usize>,
+    pub(crate) bytes: HashMap<String, usize>,
     /// Lines that mention a call or result but could not be read.
-    pub unparsed_lines: usize,
+    pub(crate) unparsed_lines: usize,
 }
 
 /// Name of the tally for results whose `tool_use` block is not in the log.
@@ -478,7 +478,7 @@ impl ClaudeProvider {
     /// Tool calls and the text bytes of their results in a session log, Bash,
     /// MCP and subagent tools alike, with the count of lines that could not be
     /// read. A result whose call is not in the log has no name.
-    pub fn tool_results(path: &Path) -> Result<ToolResults> {
+    pub(crate) fn tool_results(path: &Path) -> Result<ToolResults> {
         let file =
             fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 
