@@ -167,7 +167,12 @@ struct Breakdown {
 fn tally_breakdown(provider: &ClaudeProvider, paths: &[PathBuf]) -> Breakdown {
     let mut breakdown = Breakdown::default();
     for path in paths {
-        let Ok((by_tool, unparsed_lines)) = provider.tool_output_by_tool(path) else {
+        // A log counts as read only when both passes read it, so its tools
+        // and its programs come from the same set of logs.
+        let (Ok((by_tool, unparsed_lines)), Ok(cmds)) = (
+            provider.tool_output_by_tool(path),
+            provider.extract_commands(path),
+        ) else {
             continue;
         };
         breakdown.logs_read += 1;
@@ -177,7 +182,7 @@ fn tally_breakdown(provider: &ClaudeProvider, paths: &[PathBuf]) -> Breakdown {
             total.calls += tally.calls;
             total.bytes += tally.bytes;
         }
-        for cmd in provider.extract_commands(path).unwrap_or_default() {
+        for cmd in cmds {
             if let Some(bytes) = cmd.output_len {
                 let total = breakdown
                     .by_program
@@ -217,8 +222,9 @@ fn breakdown_report(
     let all: usize = breakdown.by_tool.values().map(|t| t.bytes).sum();
     if all == 0 {
         return format!(
-            "No tool output logged in the last {BREAKDOWN_DAYS} days ({} of {logs_total} sessions read).",
-            breakdown.logs_read
+            "No tool output logged in the last {BREAKDOWN_DAYS} days ({} of {logs_total} sessions read).{}",
+            breakdown.logs_read,
+            unread_lines_note(breakdown.unparsed_lines)
         );
     }
     let mut report = format!(
@@ -234,12 +240,7 @@ fn breakdown_report(
             tally.bytes as f64 / all as f64 * 100.0
         ));
     }
-    if breakdown.by_tool.len() > BREAKDOWN_ROWS {
-        report.push_str(&format!(
-            "\n  ({} more tools)",
-            breakdown.by_tool.len() - BREAKDOWN_ROWS
-        ));
-    }
+    report.push_str(&more_rows_note(&breakdown.by_tool, "tools"));
     if !breakdown.by_program.is_empty() {
         report.push_str(&format!(
             "\nBash output by program:\n  {:<28}{:>7}{:>9}{:>9}",
@@ -256,6 +257,7 @@ fn breakdown_report(
                 format_tokens(tally.bytes / 4),
             ));
         }
+        report.push_str(&more_rows_note(&breakdown.by_program, "programs"));
     }
     report.push_str(
         "\n  Tokens are estimated as text bytes / 4, as RTK estimates them, from the \
@@ -264,18 +266,30 @@ fn breakdown_report(
     );
     report.push_str(match saved {
         Some(_) => {
-            "\n  Saved is RTK's own record for the same days, from every project and agent \
-             that ran RTK, so it need not come from these sessions."
+            "\n  Saved is RTK's own record of what it cut, estimated the same way, for the \
+             same days, from every project and agent that ran RTK, so it need not come \
+             from these sessions."
         }
         None => "\n  Saved is blank: RTK's tracking database could not be read.",
     });
-    if breakdown.unparsed_lines > 0 {
-        report.push_str(&format!(
-            "\n  Log lines that could not be read, so are not counted: {}",
-            breakdown.unparsed_lines
-        ));
-    }
+    report.push_str(&unread_lines_note(breakdown.unparsed_lines));
     report
+}
+
+/// The line saying how many rows a table left out, or nothing when it left none.
+fn more_rows_note(tallies: &HashMap<String, ToolTally>, what: &str) -> String {
+    match tallies.len().saturating_sub(BREAKDOWN_ROWS) {
+        0 => String::new(),
+        more => format!("\n  ({more} more {what})"),
+    }
+}
+
+/// The line saying how many log lines could not be read, or nothing when all were.
+fn unread_lines_note(unparsed_lines: usize) -> String {
+    if unparsed_lines == 0 {
+        return String::new();
+    }
+    format!("\n  Log lines that could not be read, so are not counted: {unparsed_lines}")
 }
 
 /// Sort `paths` newest first, calling `mtime` once per file. A file it can't date counts as the
@@ -948,7 +962,7 @@ mod tests {
         assert!(lines[6].starts_with("  cargo ") && lines[6].ends_with("500     5.0K"));
         assert!(lines[7].starts_with("  git ") && lines[7].ends_with("250        0"));
         assert!(report.contains("bytes / 4"));
-        assert!(report.contains("RTK's own record for the same days"));
+        assert!(report.contains("RTK's own record of what it cut"));
         assert!(!report.contains("could not be read"));
     }
 
@@ -984,6 +998,33 @@ mod tests {
         assert!(report.contains("could not be read, so are not counted: 4"));
         // Ties and order: largest first, so the two smallest are the hidden ones.
         assert!(report.contains("mcp__t11") && !report.contains("mcp__t00 "));
+    }
+
+    #[test]
+    fn test_breakdown_report_without_output_still_says_what_it_missed() {
+        let breakdown = Breakdown {
+            logs_read: 1,
+            unparsed_lines: 2,
+            ..Breakdown::default()
+        };
+        assert_eq!(
+            breakdown_report(&breakdown, None, 1),
+            "No tool output logged in the last 30 days (1 of 1 sessions read).\n  \
+             Log lines that could not be read, so are not counted: 2"
+        );
+    }
+
+    #[test]
+    fn test_breakdown_report_counts_hidden_programs() {
+        let mut breakdown = sample_breakdown();
+        for n in 0..11 {
+            breakdown
+                .by_program
+                .insert(format!("p{n:02}"), ToolTally { calls: 1, bytes: 1 });
+        }
+        let report = breakdown_report(&breakdown, None, 2);
+        assert!(report.contains("\n  (3 more programs)"), "{report}");
+        assert!(!report.contains("more tools"), "{report}");
     }
 
     #[test]
