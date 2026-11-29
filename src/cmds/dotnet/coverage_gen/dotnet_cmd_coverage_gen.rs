@@ -342,7 +342,7 @@ fn isolated_trx_results_ignore_coarse_mtime() {
         Some((dir.path(), true)),
         None,
         &[],
-        started,
+        &dotnet_trx::TrxRun::after(started),
     );
     assert_eq!(summary.total, 4);
     assert_eq!(summary.passed, 3);
@@ -373,7 +373,7 @@ fn shared_trx_results_skip_stale_reports_and_accept_current_coarse_mtime() {
             Some((dir.path(), false)),
             None,
             &[],
-            started,
+            &dotnet_trx::TrxRun::after(started),
         )
     };
     write_report("old.trx", "2023-11-14T22:13:20.020Z", 9);

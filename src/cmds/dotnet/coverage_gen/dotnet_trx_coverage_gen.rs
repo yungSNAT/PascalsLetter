@@ -102,11 +102,11 @@ fn directory_scan_ignores_wrong_extensions_and_invalid_utf8() {
     )
     .expect("write invalid UTF-8");
 
-    let since = Some(SystemTime::UNIX_EPOCH);
-    assert!(parse_trx_files_in_dir_since(&dir.join("missing"), since).is_none());
-    assert!(parse_trx_files_in_dir_since(&report, since).is_none());
+    let run = TrxRun::after(SystemTime::UNIX_EPOCH);
+    assert!(parse_trx_files_in_dir(&dir.join("missing"), Some(&run)).is_none());
+    assert!(parse_trx_files_in_dir(&report, Some(&run)).is_none());
 
-    let summary = parse_trx_files_in_dir_since(dir, since).expect("valid report is retained");
+    let summary = parse_trx_files_in_dir(dir, Some(&run)).expect("valid report is retained");
     assert_eq!((summary.total, summary.passed, summary.failed), (3, 2, 1));
     assert_eq!(summary.project_count, 1);
 }
@@ -130,8 +130,8 @@ fn directory_scan_handles_entries_without_search_permission() {
 
     // A privileged runner can still stat and open files in the directory.
     let can_stat_report = fs::metadata(&report).is_ok();
-    let since = Some(SystemTime::UNIX_EPOCH);
-    let summary = parse_trx_files_in_dir_since(dir, since);
+    let run = TrxRun::after(SystemTime::UNIX_EPOCH);
+    let summary = parse_trx_files_in_dir(dir, Some(&run));
 
     fs::set_permissions(dir, original).expect("restore directory permissions");
     assert_eq!(
@@ -139,7 +139,7 @@ fn directory_scan_handles_entries_without_search_permission() {
         can_stat_report.then_some(1)
     );
     assert_eq!(
-        parse_trx_files_in_dir_since(dir, since)
+        parse_trx_files_in_dir(dir, Some(&run))
             .expect("report is accessible after restoring permissions")
             .total,
         1

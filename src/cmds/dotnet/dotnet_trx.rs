@@ -4,8 +4,11 @@ use crate::binlog::{FailedTest, TestSummary};
 use jiff::Timestamp;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -91,179 +94,190 @@ fn format_duration_between(start_dt: Timestamp, finish_dt: Timestamp) -> Option<
 }
 
 fn parse_trx_time_bounds(content: &str) -> Option<(Timestamp, Timestamp)> {
-    read_trx_time_bounds(content.as_bytes())
-}
-
-fn read_trx_time_bounds(content: impl BufRead) -> Option<(Timestamp, Timestamp)> {
-    let mut reader = Reader::from_reader(content);
-    reader.config_mut().allow_dangling_amp = true;
-    let mut buffer = Vec::new();
-
+    let mut reader = xml_reader(content);
     loop {
-        buffer.clear();
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() != "Times" {
-                    continue;
-                }
-
-                let start = extract_attr_value(&e, "start")?;
-                let finish = extract_attr_value(&e, "finish")?;
-                let start_dt = start.parse().ok()?;
-                let finish_dt = finish.parse().ok()?;
-                return Some((start_dt, finish_dt));
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "Times" => {
+                let start = extract_attr_value(&e, "start")?.parse().ok()?;
+                let finish = extract_attr_value(&e, "finish")?.parse().ok()?;
+                return Some((start, finish));
             }
-            Ok(Event::Eof) => break,
-            Err(_) => return None,
+            Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
     }
-
-    None
 }
 
-fn read_trx_with_coarse_mtime(path: &Path, cutoff: Timestamp) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let (start, finish) = read_trx_time_bounds(BufReader::new(&mut file))?;
-    if start < cutoff || finish < start {
-        return None;
+pub(super) struct TrxRun {
+    started_at: SystemTime,
+    previous: Vec<TrxDirectory>,
+}
+
+struct TrxDirectory {
+    path: PathBuf,
+    reports: HashMap<OsString, Option<[u8; 32]>>,
+}
+
+struct TrxReport {
+    summary: TestSummary,
+    bounds: Option<(Timestamp, Timestamp)>,
+    modified: Option<SystemTime>,
+}
+
+impl TrxRun {
+    pub(super) fn start<'a>(directories: impl IntoIterator<Item = &'a Path>) -> Self {
+        let previous = directories.into_iter().filter_map(snapshot).collect();
+        Self {
+            started_at: SystemTime::now(),
+            previous,
+        }
     }
 
-    file.rewind().ok()?;
-    let mut content = String::new();
-    file.read_to_string(&mut content).ok()?;
-    Some(content)
-}
-
-/// Parse TRX (Visual Studio Test Results) file to extract test summary.
-/// Returns None if the file doesn't exist or isn't a valid TRX file.
-pub fn parse_trx_file(path: &Path) -> Option<TestSummary> {
-    let content = std::fs::read_to_string(path).ok()?;
-    parse_trx_content(&content)
-}
-
-pub fn parse_trx_file_since(path: &Path, since: SystemTime) -> Option<TestSummary> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    if modified < since {
-        return None;
+    #[cfg(test)]
+    pub(super) fn after(started_at: SystemTime) -> Self {
+        Self {
+            started_at,
+            previous: Vec::new(),
+        }
     }
 
-    parse_trx_file(path)
-}
-
-pub fn parse_trx_files_in_dir(dir: &Path) -> Option<TestSummary> {
-    parse_trx_files_in_dir_since(dir, None)
-}
-
-pub fn parse_trx_files_in_dir_since(dir: &Path, since: Option<SystemTime>) -> Option<TestSummary> {
-    if !dir.exists() || !dir.is_dir() {
-        return None;
+    fn changed(&self, path: &Path, content: &str) -> Option<bool> {
+        let path = fs::canonicalize(path).ok()?;
+        let parent = path.parent()?;
+        let previous = self.previous.iter().find(|directory| {
+            directory.path == parent
+                || fs::canonicalize(&directory.path).is_ok_and(|dir| dir == parent)
+        })?;
+        match previous.reports.get(path.file_name()?) {
+            None => Some(true),
+            Some(Some(old)) => {
+                let current: [u8; 32] = Sha256::digest(content).into();
+                Some(current != *old)
+            }
+            Some(None) => None,
+        }
     }
 
-    let mut summaries = Vec::new();
+    pub(super) fn parse_file(&self, path: &Path) -> Option<TestSummary> {
+        read_trx_report(path, Some(self)).map(|report| report.summary)
+    }
+
+    pub(super) fn latest_in_dir(&self, dir: &Path) -> Option<TestSummary> {
+        trx_paths(dir)?
+            .filter_map(|path| read_trx_report(&path, Some(self)))
+            .max_by_key(|report| report.modified)
+            .map(|report| report.summary)
+    }
+}
+
+fn is_trx(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("trx"))
+}
+
+fn trx_paths(dir: &Path) -> Option<impl Iterator<Item = PathBuf>> {
+    Some(
+        fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_trx(path)),
+    )
+}
+
+fn snapshot(dir: &Path) -> Option<TrxDirectory> {
+    let mut reports = HashMap::new();
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if is_trx(&path) {
+                    let revision = fs::metadata(&path)
+                        .ok()
+                        .filter(|metadata| metadata.is_file())
+                        .and_then(|_| fs::read(&path).ok())
+                        .map(|bytes| Sha256::digest(bytes).into());
+                    let name = fs::canonicalize(&path)
+                        .ok()
+                        .and_then(|path| path.file_name().map(OsString::from))
+                        .unwrap_or_else(|| entry.file_name());
+                    reports.insert(name, revision);
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(TrxDirectory {
+        path: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+        reports,
+    })
+}
+
+fn read_trx_report(path: &Path, run: Option<&TrxRun>) -> Option<TrxReport> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok();
+    let content = fs::read_to_string(path).ok()?;
+    let bounds = parse_trx_time_bounds(&content);
+    if let Some(run) = run {
+        // Recorded run times take precedence over filesystem mtime. Some
+        // writers omit Times, so compare against the pre-launch directory then.
+        let current = if let Some((start, finish)) = bounds {
+            finish >= start && Timestamp::try_from(run.started_at).is_ok_and(|at| start >= at)
+        } else {
+            run.changed(path, &content)
+                .unwrap_or_else(|| modified.is_some_and(|mtime| mtime >= run.started_at))
+        };
+        if !current {
+            return None;
+        }
+    }
+    Some(TrxReport {
+        summary: parse_trx_content(&content)?,
+        bounds,
+        modified,
+    })
+}
+
+pub(super) fn parse_trx_files_in_dir(dir: &Path, run: Option<&TrxRun>) -> Option<TestSummary> {
+    let mut merged = None;
     let mut min_start: Option<Timestamp> = None;
     let mut max_finish: Option<Timestamp> = None;
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_none_or(|e| !e.eq_ignore_ascii_case("trx"))
-        {
-            continue;
-        }
-
-        let coarse_cutoff = if let Some(since) = since {
-            let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()) else {
-                continue;
-            };
-            if modified < since {
-                let Ok(cutoff) = Timestamp::try_from(since) else {
-                    continue;
-                };
-                Some(cutoff)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // A filesystem may round down mtime even for a report from this run.
-        let content = match coarse_cutoff {
-            Some(cutoff) => read_trx_with_coarse_mtime(&path, cutoff),
-            None => std::fs::read_to_string(&path).ok(),
-        };
-        let Some(content) = content else {
+    for path in trx_paths(dir)? {
+        let Some(report) = read_trx_report(&path, run) else {
             continue;
         };
-
-        let bounds = parse_trx_time_bounds(&content);
-        if let Some(cutoff) = coarse_cutoff
-            && !bounds.is_some_and(|(start, finish)| start >= cutoff && finish >= start)
-        {
-            continue;
-        }
-        if let Some((start, finish)) = bounds {
+        if let Some((start, finish)) = report.bounds {
             min_start = Some(min_start.map_or(start, |prev| prev.min(start)));
             max_finish = Some(max_finish.map_or(finish, |prev| prev.max(finish)));
         }
-
-        if let Some(summary) = parse_trx_content(&content) {
-            summaries.push(summary);
-        }
+        add_trx_summary(
+            merged.get_or_insert_with(TestSummary::default),
+            report.summary,
+        );
     }
 
-    if summaries.is_empty() {
-        return None;
-    }
-
-    let mut merged = TestSummary::default();
-    for summary in summaries {
-        merged.passed += summary.passed;
-        merged.failed += summary.failed;
-        merged.skipped += summary.skipped;
-        merged.total += summary.total;
-        merged.failed_tests.extend(summary.failed_tests);
-        merged.project_count += summary.project_count.max(1);
-        if merged.duration_text.is_none() {
-            merged.duration_text = summary.duration_text;
-        }
-    }
-
+    let mut merged = merged?;
     if let (Some(start), Some(finish)) = (min_start, max_finish) {
         merged.duration_text = format_duration_between(start, finish);
     }
-
     Some(merged)
 }
 
-pub fn find_recent_trx_in_testresults() -> Option<PathBuf> {
-    find_recent_trx_in_dir(Path::new("./TestResults"))
-}
-
-fn find_recent_trx_in_dir(dir: &Path) -> Option<PathBuf> {
-    if !dir.exists() {
-        return None;
+pub(super) fn add_trx_summary(merged: &mut TestSummary, report: TestSummary) {
+    merged.passed += report.passed;
+    merged.failed += report.failed;
+    merged.skipped += report.skipped;
+    merged.total += report.total;
+    merged.failed_tests.extend(report.failed_tests);
+    merged.project_count += report.project_count.max(1);
+    if merged.duration_text.is_none() {
+        merged.duration_text = report.duration_text;
     }
-
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let path = entry.path();
-            let is_trx = path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("trx"));
-            if !is_trx {
-                return None;
-            }
-
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path)
 }
 
 fn parse_trx_content(content: &str) -> Option<TestSummary> {
@@ -441,6 +455,71 @@ mod tests {
     }
 
     #[test]
+    fn trx_file_since_uses_recorded_run_time_on_both_sides_of_the_mtime_cutoff() {
+        let dir = crate::core::test_isolation::tempdir();
+        let report = dir.path().join("report.trx");
+        let tick = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let started = tick + Duration::from_millis(100);
+        for (time, mtime, expected) in [
+            ("2023-11-14T22:13:20.200Z", tick, Some(3)),
+            (
+                "2023-11-14T22:13:20.020Z",
+                tick + Duration::from_secs(1),
+                None,
+            ),
+        ] {
+            std::fs::write(
+                &report,
+                format!(r#"<TestRun><Times start="{time}" finish="{time}"/><Counters total="3" passed="3"/></TestRun>"#),
+            )
+            .expect("write TRX fixture");
+            set_mtime(&report, mtime);
+            assert_eq!(
+                TrxRun::after(started)
+                    .parse_file(&report)
+                    .map(|result| result.total),
+                expected,
+                "recorded start {time}"
+            );
+        }
+    }
+
+    #[test]
+    fn trx_snapshot_keeps_new_and_rewritten_reports_but_ignores_untimed_touches() {
+        let scratch = tempfile::tempdir().expect("create scratch directory");
+        let dir = scratch.path();
+        let old = dir.join("old.trx");
+        let rewritten = dir.join("rewritten.trx");
+        let new = dir.join("new.TRX");
+        let write_report = |path: &Path, count| {
+            fs::write(
+                path,
+                format!(r#"<TestRun><Counters total="{count}" /></TestRun>"#),
+            )
+            .expect("write untimed report");
+        };
+        write_report(&old, 9);
+        write_report(&rewritten, 8);
+        let run = TrxRun::start([dir]);
+        write_report(&rewritten, 3);
+        write_report(&new, 2);
+
+        let coarse_tick = run.started_at - Duration::from_secs(2);
+        set_mtime(&new, coarse_tick);
+        set_mtime(&rewritten, coarse_tick + Duration::from_secs(1));
+        set_mtime(&old, run.started_at + Duration::from_secs(1));
+
+        assert!(run.parse_file(&old).is_none());
+        assert_eq!(run.parse_file(&new).expect("new report").total, 2);
+        assert_eq!(
+            run.latest_in_dir(dir).expect("latest current report").total,
+            3
+        );
+        let merged = parse_trx_files_in_dir(dir, Some(&run)).expect("merged current reports");
+        assert_eq!((merged.total, merged.project_count), (5, 2));
+    }
+
+    #[test]
     fn test_parse_trx_content_extracts_passed_counts() {
         let trx = r#"<?xml version="1.0" encoding="utf-8"?>
 <TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
@@ -584,7 +663,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let missing_dir = temp_dir.path().join("TestResults");
 
-        let found = find_recent_trx_in_dir(&missing_dir);
+        let found = TrxRun::after(SystemTime::UNIX_EPOCH).latest_in_dir(&missing_dir);
         assert!(found.is_none());
     }
 
@@ -596,13 +675,17 @@ mod tests {
 
         let old_trx = testresults_dir.join("old.trx");
         let new_trx = testresults_dir.join("new.trx");
-        std::fs::write(&old_trx, "old").expect("write old");
+        std::fs::write(&old_trx, r#"<TestRun><Counters total="1" /></TestRun>"#)
+            .expect("write old");
         set_mtime(&old_trx, SystemTime::now() - Duration::from_secs(10));
-        std::fs::write(&new_trx, "new").expect("write new");
+        std::fs::write(&new_trx, r#"<TestRun><Counters total="2" /></TestRun>"#)
+            .expect("write new");
         set_mtime(&new_trx, SystemTime::now() + Duration::from_secs(10));
 
-        let found = find_recent_trx_in_dir(&testresults_dir).expect("should find newest trx");
-        assert_eq!(found, new_trx);
+        let found = TrxRun::after(SystemTime::UNIX_EPOCH)
+            .latest_in_dir(&testresults_dir)
+            .expect("should find newest trx");
+        assert_eq!(found.total, 2);
     }
 
     #[test]
@@ -614,7 +697,7 @@ mod tests {
         let txt = testresults_dir.join("notes.txt");
         std::fs::write(&txt, "noop").expect("write txt");
 
-        let found = find_recent_trx_in_dir(&testresults_dir);
+        let found = TrxRun::after(SystemTime::UNIX_EPOCH).latest_in_dir(&testresults_dir);
         assert!(found.is_none());
     }
 
@@ -643,7 +726,7 @@ mod tests {
         std::fs::write(trx_dir.join("a.trx"), trx_one).expect("write first trx");
         std::fs::write(trx_dir.join("b.trx"), trx_two).expect("write second trx");
 
-        let summary = parse_trx_files_in_dir(&trx_dir).expect("merged summary");
+        let summary = parse_trx_files_in_dir(&trx_dir, None).expect("merged summary");
         assert_eq!(summary.total, 30);
         assert_eq!(summary.passed, 29);
         assert_eq!(summary.failed, 1);
@@ -670,7 +753,8 @@ mod tests {
         std::fs::write(&new_path, trx_new).expect("write new trx");
         set_mtime(&new_path, SystemTime::now() + Duration::from_secs(10));
 
-        let summary = parse_trx_files_in_dir_since(&trx_dir, Some(since)).expect("merged summary");
+        let summary =
+            parse_trx_files_in_dir(&trx_dir, Some(&TrxRun::after(since))).expect("merged summary");
         assert_eq!(summary.total, 3);
         assert_eq!(summary.failed, 1);
     }
@@ -685,7 +769,7 @@ mod tests {
 <TestRun><ResultSummary><Counters total="3" executed="3" passed="2" failed="1" /></ResultSummary></TestRun>"#;
         std::fs::write(trx_dir.join("UPPER.TRX"), trx).expect("write trx");
 
-        let summary = parse_trx_files_in_dir_since(&trx_dir, None).expect("summary");
+        let summary = parse_trx_files_in_dir(&trx_dir, None).expect("summary");
         assert_eq!(summary.total, 3);
         assert_eq!(summary.failed, 1);
     }
