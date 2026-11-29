@@ -177,18 +177,23 @@ impl TrxRun {
         let contains = |dir: &Path| dir == parent || reported_parent.as_deref() == Some(dir);
         let mut known = false;
         let mut retargeted = false;
+        let mut direct_snapshot = false;
         let mut current: Option<[u8; 32]> = None;
         for directory in &self.previous {
             if directory.resolved {
                 for configured in &directory.configured_paths {
-                    if fs::canonicalize(configured)
-                        .is_ok_and(|dir| dir != directory.path && contains(&dir))
+                    if let Ok(resolved) = fs::canonicalize(configured)
+                        && contains(&resolved)
                     {
-                        if reported_dir.as_deref() == Some(configured.as_path()) {
+                        let direct = reported_dir.as_deref() == Some(configured.as_path());
+                        if resolved == directory.path {
+                            direct_snapshot |=
+                                direct || reported_dir.as_deref() == Some(resolved.as_path());
+                        } else if direct {
                             return Some(false);
+                        } else {
+                            retargeted = true;
                         }
-                        // A stable snapshot may independently cover the resolved report.
-                        retargeted = true;
                     }
                 }
             }
@@ -215,7 +220,12 @@ impl TrxRun {
                 known = true;
             }
         }
-        known.then_some(true).or(retargeted.then_some(false))
+        // Canonicalisation alone cannot distinguish a path through a retargeted
+        // alias from a report named directly in a stable results directory.
+        if retargeted && !direct_snapshot {
+            return Some(false);
+        }
+        known.then_some(true)
     }
 
     #[cfg(test)]
