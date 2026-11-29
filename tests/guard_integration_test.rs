@@ -376,6 +376,124 @@ fn git_branch_dash_prefixed_name_after_double_dash_attempts_creation_not_a_silen
 }
 
 #[test]
+fn git_branch_in_repo_with_no_branches_prints_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git_in_dir(dir.path(), &["init", "-q", "-b", "main"]);
+
+    let (stdout, stderr, code) = rtk_output_in_dir(dir.path(), &["git", "branch"]);
+
+    assert_eq!(code, Some(0), "stderr={stderr:?}");
+    assert_eq!(stdout, "", "git prints nothing for an unborn repo");
+}
+
+#[test]
+fn git_branch_plain_listing_leaves_out_remote_only_refs() {
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch"]);
+    let raw = git(dir.path()).arg("branch").output().expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("remote-only"),
+        "a plain listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+#[test]
+fn git_branch_verbose_listing_leaves_out_remote_only_refs() {
+    // `-v` reaches the same list path as a plain `git branch`, so the listing stays local.
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/only-upstream", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch", "-v"]);
+    let raw = git(dir.path())
+        .args(["branch", "-v"])
+        .output()
+        .expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("only-upstream"),
+        "a verbose listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+/// `rtk git <args>` prints byte for byte what `git <args>` prints in `dir`.
+fn assert_rtk_git_prints_as_git(dir: &std::path::Path, args: &[&str]) {
+    let rtk_args: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+    let (stdout, stderr, code) = rtk_output_in_dir(dir, &rtk_args);
+    let raw = git(dir).args(args).output().expect("spawn git");
+
+    assert_eq!(code, Some(0), "{args:?}: stderr={stderr:?}");
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout), "{args:?}");
+}
+
+#[test]
+fn git_branch_on_an_orphan_branch_prints_no_current_line() {
+    // git marks no branch current before the orphan's first commit.
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "dev"]);
+    git_in_dir(dir.path(), &["checkout", "-q", "--orphan", "tmp"]);
+
+    assert_rtk_git_prints_as_git(dir.path(), &["branch"]);
+}
+
+#[test]
+fn git_branch_dash_l_with_a_pattern_lists_the_matching_branches() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "feat-a"]);
+
+    assert_rtk_git_prints_as_git(dir.path(), &["branch", "-l", "ma*"]);
+}
+
+/// Output whose shape the user chose (a format, a sort order, columns) and
+/// `--show-current` reach the caller exactly as git prints them: a script
+/// reading `--format` output must not get rtk's indentation.
+#[test]
+fn git_branch_user_shaped_output_prints_as_git() {
+    // One branch: the indented compact view is no more tokens than git's text.
+    let dir = init_git_repo();
+    for args in [
+        &["branch", "--format=%(refname:short)"][..],
+        &["branch", "--format=%(objectname)"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+
+    git_in_dir(dir.path(), &["branch", "zeta"]);
+    for args in [
+        &["branch", "--sort=-refname"][..],
+        &["branch", "--list", "--column=always"],
+        &["branch", "--show-current"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
+#[test]
+fn git_branch_raw_listing_kept_by_the_guard_gains_no_blank_line() {
+    // The compact view (`* main` plus a remote-only section) is longer than
+    // git's own listing here, so rtk prints git's listing as it is.
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/feat", "HEAD"],
+    );
+
+    assert_rtk_git_prints_as_git(dir.path(), &["branch", "-a"]);
+}
+
+#[test]
 fn git_log_malformed_digit_run_propagates_real_git_error() {
     // "-5x" isn't a valid git log limit; real git rejects it outright ("fatal: '5x': not an
     // integer", verified against git 2.51). run_log's internal limit-parsing for this
