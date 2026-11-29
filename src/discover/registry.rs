@@ -5532,6 +5532,66 @@ mod tests {
         }
     }
 
+    /// A quoted operand is one literal word when its body holds no expansion or
+    /// escape, and a backslash inside a path only escapes the next character, so
+    /// both reach `rtk read` as the same single file `head` would have read.
+    #[test]
+    fn test_rewrite_head_tail_quoted_and_backslash_paths() {
+        for (cmd, want) in [
+            (
+                "head -5 \"My Folder/a.txt\"",
+                "rtk read \"My Folder/a.txt\" --head-lines 5",
+            ),
+            (
+                "head -n 5 'My Folder/a.txt'",
+                "rtk read 'My Folder/a.txt' --head-lines 5",
+            ),
+            ("head 'a b.txt'", "rtk read 'a b.txt' --head-lines 10"),
+            (
+                "tail -n 3 \"logs/build 1.log\"",
+                "rtk read \"logs/build 1.log\" --tail-lines 3",
+            ),
+            ("head -5 C:\\a.txt", "rtk read C:\\a.txt --head-lines 5"),
+            (
+                "tail --lines=2 C:\\logs\\b.txt",
+                "rtk read C:\\logs\\b.txt --tail-lines 2",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(want.into()),
+                "must rewrite: {}",
+                cmd
+            );
+        }
+    }
+
+    /// Quoting that still expands, escapes or splits stays native.
+    #[test]
+    fn test_rewrite_head_tail_unsafe_quoting_stays_native() {
+        for cmd in [
+            "head -5 \"$HOME/a.txt\"",
+            "head -5 \"a`x`.txt\"",
+            "head -5 \"a\\\"b.txt\"",
+            "head -5 'a\\b.txt'",
+            "head -5 ''",
+            "head -5 \"\"",
+            "head -5 'a.txt'b",
+            "head -5 'a' 'b'",
+            "head -5 \"a b\" c",
+            "head -5 a\\",
+            "tail -n 2 \\a.txt",
+            "tail -n 2 '-n'",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "must stay native: {}",
+                cmd
+            );
+        }
+    }
+
     #[test]
     fn test_rewrite_tail_plain_operand_still_rewrites() {
         assert_eq!(
