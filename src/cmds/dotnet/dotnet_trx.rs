@@ -776,6 +776,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn trx_snapshot_rejects_nested_results_through_a_retargeted_directory() {
+        let scratch = crate::core::test_isolation::tempdir();
+        let original = scratch.path().join("original");
+        let replacement = scratch.path().join("replacement");
+        let alias = scratch.path().join("results");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir_all(replacement.join("nested")).unwrap();
+        let stale = replacement.join("nested/stale.trx");
+        fs::write(&stale, UNTIMED_TRX).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let run = TrxRun::start([alias.as_path()]);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        set_mtime(&stale, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&alias.join("nested/stale.trx")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_requires_freshness_for_new_links_to_external_reports() {
+        let scratch = crate::core::test_isolation::tempdir();
+        let results = scratch.path().join("results");
+        fs::create_dir(&results).unwrap();
+        let external = scratch.path().join("external.trx");
+        fs::write(&external, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([results.as_path()]);
+        set_mtime(&external, run.started_at - Duration::from_secs(2));
+
+        let alias = results.join("alias.trx");
+        std::os::unix::fs::symlink(&external, &alias).unwrap();
+        assert!(run.parse_file(&alias).is_none());
+
+        set_mtime(&external, run.started_at + Duration::from_secs(2));
+        assert_eq!(run.parse_file(&alias).unwrap().passed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn trx_snapshot_rejects_a_missing_directory_replaced_with_a_link() {
         let root = crate::core::test_isolation::tempdir();
         let target = crate::core::test_isolation::tempdir();
@@ -807,6 +846,13 @@ mod tests {
 
         assert!(run.parse_file(&alias.join("current.trx")).is_none());
         assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+        fs::create_dir(stable.path().join("nested")).unwrap();
+        assert_eq!(
+            run.parse_file(&stable.path().join("nested/../current.trx"))
+                .unwrap()
+                .passed,
+            1
+        );
     }
 
     #[cfg(unix)]
