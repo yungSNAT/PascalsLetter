@@ -11,8 +11,9 @@ use crate::discover::provider::{
     UNNAMED_TOOL,
 };
 use crate::discover::registry::{
-    Classification, ExcludePattern, classify_command, compile_exclude_patterns,
-    normalize_transparent_prefixes, rewrite_command_precompiled, split_command_chain,
+    Classification, ExcludePattern, classify_command, collapse_line_continuations,
+    compile_exclude_patterns, normalize_transparent_prefixes, rewrite_command_precompiled,
+    split_command_chain,
 };
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -167,7 +168,12 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
         .then(|| rewrite_command_precompiled(command, excluded, prefixes))
         .flatten()
         .map(|whole| blank(&whole));
-    let code = blank(command);
+    // Split the text the rewrite split: its line continuations collapsed first.
+    let code = if hooked.is_some() {
+        blank(&collapse_line_continuations(command))
+    } else {
+        blank(command)
+    };
     let parts = split_for_permissions(&code);
     let hooked_parts = hooked
         .as_deref()
