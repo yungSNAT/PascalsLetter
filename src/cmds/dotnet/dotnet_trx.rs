@@ -187,8 +187,8 @@ impl TrxRun {
                     .is_some_and(|path| path.starts_with(dir))
         };
         let mut known = false;
-        let mut retargeted = false;
-        let mut direct_snapshot = false;
+        let mut retargeted = Vec::new();
+        let mut stable_routes = Vec::new();
         let mut current: Option<[u8; 32]> = None;
         for directory in &self.previous {
             for configured in &directory.configured_paths {
@@ -197,12 +197,13 @@ impl TrxRun {
                 };
                 let direct = reported_locations.contains(&directory_entry_location(configured));
                 if resolved == directory.path {
-                    direct_snapshot |=
-                        contains(&resolved) && (direct || reported_locations.contains(&resolved));
+                    if under(&resolved) && (direct || reported_locations.contains(&resolved)) {
+                        stable_routes.push(resolved);
+                    }
                 } else if direct {
                     return Some(false);
-                } else {
-                    retargeted |= under(&resolved);
+                } else if under(&resolved) {
+                    retargeted.push(resolved);
                 }
             }
             // A new link in a snapshotted directory can name an older external file.
@@ -216,7 +217,8 @@ impl TrxRun {
             };
             // A reported entry can become resolvable after the snapshot.
             let entry = reported_entry.as_ref().and_then(|entry| reports.get(entry));
-            let fingerprints = [entry, reports.get(path), reports.get(&canonical)];
+            let target = reports.get(&canonical);
+            let fingerprints = [entry, reports.get(path), target];
             for previous in fingerprints.into_iter().flatten() {
                 let Some(old) = previous else {
                     return Some(false);
@@ -224,12 +226,15 @@ impl TrxRun {
                 if *old == *current.get_or_insert_with(|| Sha256::digest(content).into()) {
                     return Some(false);
                 }
-                known = true;
             }
+            known |= target.is_some();
         }
-        // Canonicalisation alone cannot distinguish a path through a retargeted
-        // alias from a report named directly in a stable results directory.
-        if retargeted && !direct_snapshot {
+        // Each retargeted destination needs a stable route into its tree.
+        if retargeted.iter().any(|destination| {
+            !stable_routes
+                .iter()
+                .any(|route| route.starts_with(destination))
+        }) {
             return Some(false);
         }
         known.then_some(true)
