@@ -1245,6 +1245,17 @@ mod tests {
         assert!(!is_known_stock_pi_plugin(&modified));
     }
 
+    /// Upstream's stock extension straight before its `rewrite --` fix
+    /// (rtk-ai/rtk 9748ac0d) is a stock copy a Pi user may hold: it must be
+    /// recognised so the installer upgrades it.
+    #[test]
+    fn test_upstream_pre_double_dash_pi_plugin_is_known() {
+        assert!(
+            KNOWN_PI_PLUGIN_HASHES
+                .contains(&"a9bd68b0884ac83653f36eb59afc8b7bc9461c93e2746e7dc10f50f53570e7b9")
+        );
+    }
+
     #[test]
     fn test_all_git_pi_plugin_revisions_are_allowlisted() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
