@@ -203,7 +203,9 @@ export function runHookOpencode(
 ): Promise<string | null> {
   const argv = ["hook", "opencode"]
   if (agent) argv.push("--agent", agent)
-  argv.push(command)
+  // `--` keeps a command that starts with `-` (such as `--agent=plan`) from
+  // being read as a flag
+  argv.push("--", command)
 
   return new Promise((resolve) => {
     execFile(rtkBin, argv, { encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (error, stdout) => {
