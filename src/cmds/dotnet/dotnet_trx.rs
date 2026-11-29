@@ -125,14 +125,15 @@ struct TrxReport {
 
 impl TrxRun {
     pub(super) fn start<'a>(directories: impl IntoIterator<Item = &'a Path>) -> Self {
-        let previous = directories
-            .into_iter()
-            .map(|dir| {
-                let path = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-                let reports = snapshot(&path);
-                TrxDirectory { path, reports }
-            })
-            .collect();
+        let mut previous: Vec<TrxDirectory> = Vec::new();
+        for dir in directories {
+            let path = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if previous.iter().any(|record| record.path == path) {
+                continue;
+            }
+            let reports = snapshot(&path);
+            previous.push(TrxDirectory { path, reports });
+        }
         Self {
             started_at: SystemTime::now(),
             previous,
@@ -148,25 +149,44 @@ impl TrxRun {
     }
 
     fn changed(&self, path: &Path, content: &str) -> Option<bool> {
-        let Ok(path) = fs::canonicalize(path) else {
+        let Ok(canonical) = fs::canonicalize(path) else {
             return Some(false);
         };
-        let parent = path.parent()?;
-        let previous = self.previous.iter().find(|directory| {
-            directory.path == parent
-                || fs::canonicalize(&directory.path).is_ok_and(|dir| dir == parent)
-        })?;
-        let Some(reports) = &previous.reports else {
-            return Some(false);
-        };
-        match reports.get(&path) {
-            None => Some(true),
-            Some(Some(old)) => {
-                let current: [u8; 32] = Sha256::digest(content).into();
-                Some(current != *old)
+        let parent = canonical.parent()?;
+        let reported_parent = path
+            .parent()
+            .map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let reported_entry = reported_parent
+            .as_deref()
+            .zip(path.file_name())
+            .map(|(dir, name)| dir.join(name));
+        let contains = |dir: &Path| dir == parent || reported_parent.as_deref() == Some(dir);
+        let mut known = false;
+        let mut current: Option<[u8; 32]> = None;
+        for directory in &self.previous {
+            let owns_entry = contains(&directory.path)
+                || fs::canonicalize(&directory.path).is_ok_and(|dir| contains(&dir));
+            known |= owns_entry;
+            let Some(reports) = &directory.reports else {
+                if owns_entry {
+                    return Some(false);
+                }
+                continue;
+            };
+            // A reported entry can become resolvable after the snapshot.
+            let entry = reported_entry.as_ref().and_then(|entry| reports.get(entry));
+            let fingerprints = [entry, reports.get(path), reports.get(&canonical)];
+            for previous in fingerprints.into_iter().flatten() {
+                let Some(old) = previous else {
+                    return Some(false);
+                };
+                if *old == *current.get_or_insert_with(|| Sha256::digest(content).into()) {
+                    return Some(false);
+                }
+                known = true;
             }
-            Some(None) => Some(false),
         }
+        known.then_some(true)
     }
 
     pub(super) fn parse_file(&self, path: &Path) -> Option<TestSummary> {
