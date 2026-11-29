@@ -259,7 +259,10 @@ impl TrxRun {
                 if resolved == directory.path {
                     if under(&resolved)
                         && (direct_path
-                            || configured.entries.iter().any(named)
+                            || configured
+                                .entries
+                                .iter()
+                                .any(|entry| reported_locations.contains(&entry.name))
                             || reported_locations.contains(&resolved))
                     {
                         stable_routes.push(resolved);
