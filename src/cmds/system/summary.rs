@@ -131,7 +131,9 @@ fn detect_output_type(output: &str, command: &str) -> OutputType {
 fn summarize_tests(output: &str, result: &mut Vec<String>) {
     result.push("Test Results:".to_string());
 
-    let mut passed = 0;
+    // Pass markers without a count; shown only when no passed count was read.
+    let mut pass_markers = 0;
+    let mut passed: Option<usize> = None;
     let mut failed = 0;
     let mut skipped = 0;
     let mut failures = Vec::new();
@@ -144,10 +146,10 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
         let lower = line.to_lowercase();
         if lower.contains("passed") || lower.contains("✓") || lower.contains("ok") {
             if let Some(n) = extract_number(&lower, "passed") {
-                passed = passed.max(n);
+                passed = passed.max(Some(n));
                 passed_counts += usize::from(n > 0);
             } else {
-                passed += 1;
+                pass_markers += 1;
             }
         }
         if lower.contains("failed") || lower.contains("[x]") || lower.contains("fail") {
@@ -169,7 +171,11 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
     }
 
     let floor = |counts: usize| if counts > 1 { "at least " } else { "" };
-    result.push(format!("   [ok] {}{} passed", floor(passed_counts), passed));
+    result.push(format!(
+        "   [ok] {}{} passed",
+        floor(passed_counts),
+        passed.unwrap_or(pass_markers)
+    ));
     if failed > 0 {
         result.push(format!(
             "   [FAIL] {}{} failed",
