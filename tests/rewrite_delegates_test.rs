@@ -57,6 +57,30 @@ fn rewrite_after_double_dash_treats_an_option_as_the_command() {
     }
 }
 
+/// The OpenCode plugin calls `rtk hook opencode [--agent <name>] -- <command>`.
+/// After `--`, an option-shaped command is judged as a command: no usage text,
+/// and `--agent=plan` neither sets nor repeats the agent (a repeat would be a
+/// usage error).
+#[test]
+fn hook_opencode_after_double_dash_treats_an_option_as_the_command() {
+    for args in [
+        &["hook", "opencode", "--", "--agent=plan"][..],
+        &["hook", "opencode", "--agent", "build", "--", "--agent=plan"],
+        &["hook", "opencode", "--", "--help"],
+    ] {
+        let output = common::rtk_command()
+            .args(args)
+            .output()
+            .expect("run rtk hook opencode");
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            "{}",
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
 /// The double dash itself is not part of the command: an ordinary command
 /// after it is rewritten as it is without one.
 #[test]
