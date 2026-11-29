@@ -524,14 +524,35 @@ fn gh_login() -> Result<String> {
     Ok(login)
 }
 
-fn gh_repo_exists(full: &str) -> bool {
-    gh(&gh_args(&[
-        "api",
-        &format!("repos/{full}"),
-        "--jq",
-        ".name",
-    ]))
-    .is_ok()
+fn private_repo_exists(full: &str) -> Result<bool> {
+    let out = std::process::Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{full}"),
+            "--include",
+            "--jq",
+            ".visibility",
+        ])
+        .output()
+        .context("run gh to verify repository visibility")?;
+    let response = String::from_utf8_lossy(&out.stdout);
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/"))
+        .and_then(|line| line.split_ascii_whitespace().nth(1));
+    if !out.status.success() && status == Some("404") {
+        return Ok(false);
+    }
+    let body = response
+        .split_once("\r\n\r\n")
+        .or_else(|| response.split_once("\n\n"))
+        .map(|(_, body)| body.trim());
+    anyhow::ensure!(
+        out.status.success() && status == Some("200") && body == Some("private"),
+        "Cannot verify that {full} is private. Choose a private repository before publishing."
+    );
+    Ok(true)
 }
 
 fn try_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<()> {
@@ -611,7 +632,7 @@ pub fn run_publish(name: Option<&str>, force: bool) -> Result<i32> {
             );
         }
     }
-    println!("Publish «{}» publicly — where?", card.display);
+    println!("Publish «{}» — where?", card.display);
     println!();
     let choice = select_menu(
         &[
@@ -757,17 +778,23 @@ fn publish_repo(
         }
     }
 
+    let visibility = if private { "private" } else { "public" };
     if !crate::core::pipeline_cmd::gh_available() {
         println!("The `gh` CLI is not available, so rtk cannot create the repo for you.");
         println!("Publish manually:");
         println!(
-            "  1. create a PUBLIC repo named {}",
+            "  1. create a {} repo named {}",
+            visibility.to_ascii_uppercase(),
             repo_slug(&card.display)
         );
         println!(
             "  2. add pipeline.toml (your pipeline file) and README.md (rtk pipeline share --md)"
         );
-        println!("  3. add the repo topic `rtk-pipeline` so `rtk pipeline search` finds it");
+        if private {
+            println!("  3. grant repository access to anyone who should install it");
+        } else {
+            println!("  3. add the repo topic `rtk-pipeline` so `rtk pipeline search` finds it");
+        }
         println!(
             "  4. share: rtk pipeline add github:<you>/{}",
             repo_slug(&card.display)
@@ -816,7 +843,17 @@ fn publish_repo(
     }
 
     let full = format!("{login}/{repo}");
-    let exists = gh_repo_exists(&full);
+    let exists = if private {
+        private_repo_exists(&full)?
+    } else {
+        gh(&gh_args(&[
+            "api",
+            &format!("repos/{full}"),
+            "--jq",
+            ".name",
+        ]))
+        .is_ok()
+    };
     let headline = card.headline();
     let desc = description(&login, &repo, headline.as_deref());
 
@@ -828,7 +865,6 @@ fn publish_repo(
     println!(
         "  - the aggregate percentages from your share card (no commands, no paths, no history)"
     );
-    let visibility = if private { "private" } else { "public" };
     println!();
     println!(
         "Repo:         https://github.com/{full}  ({})",
@@ -854,9 +890,7 @@ fn publish_repo(
         return Ok(1);
     }
 
-    if exists {
-        gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
-    } else {
+    if !exists {
         gh(&gh_args(&[
             "repo",
             "create",
@@ -866,6 +900,15 @@ fn publish_repo(
             &desc,
         ]))
         .context("gh repo create")?;
+    }
+    if private {
+        anyhow::ensure!(
+            private_repo_exists(&full)?,
+            "Cannot verify that {full} is private. Try again before publishing."
+        );
+    }
+    if exists {
+        gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
     }
     // The topic is the discovery channel — meaningless on a private repo,
     // where it would only suggest a listing that never happens.

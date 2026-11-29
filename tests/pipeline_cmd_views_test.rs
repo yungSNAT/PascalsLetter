@@ -1135,3 +1135,165 @@ fn publishing_to_a_private_repository_still_warns_it_is_published() {
     );
     assert!(run.screen.contains("not published"), "{}", run.screen);
 }
+
+#[test]
+fn manual_publishing_instructions_follow_the_selected_visibility() {
+    let home = Home::with_pipeline("[pipeline]\nname = \"tidy\"\nextends = \"rtk:default\"\n");
+    let no_gh = home.path().join("empty-bin");
+    std::fs::create_dir(&no_gh).expect("empty path");
+    for (key, visibility) in [(b"1", "PUBLIC"), (b"2", "PRIVATE")] {
+        let mut command = home.command(&["pipeline", "share", "publish"]);
+        command.env("PATH", &no_gh);
+        let run = common::tty::run_answering(
+            command,
+            b"",
+            &[("no discovery", key), ("continue? [y/N]", b"y\n")],
+        );
+        assert!(run.success, "{}", run.screen);
+        assert!(
+            run.screen.contains(&format!(
+                "create a {visibility} repo named rtk-pipeline-tidy"
+            )),
+            "{}",
+            run.screen
+        );
+        assert_eq!(
+            run.screen.contains("add the repo topic"),
+            visibility == "PUBLIC",
+            "{}",
+            run.screen
+        );
+        assert_eq!(
+            run.screen.contains("grant repository access"),
+            visibility == "PRIVATE",
+            "{}",
+            run.screen
+        );
+    }
+}
+
+#[test]
+fn repository_publishing_requires_explicit_consent_for_flagged_source() {
+    let home = Home::with_pipeline(
+        "[pipeline]\nname = \"varrock-notes\"\nextends = \"rtk:default\"\n# Editor: editor@example.org\n",
+    );
+    let no_gh = home.path().join("empty-bin");
+    std::fs::create_dir(&no_gh).expect("empty path");
+
+    for (answer, accepted) in [(b"yes\n".as_slice(), false), (b"publish anyway\n", true)] {
+        let mut command = home.command(&["pipeline", "share", "publish"]);
+        command.env("PATH", &no_gh);
+        let run = common::tty::run_answering(
+            command,
+            b"",
+            &[
+                ("no discovery", b"2"),
+                ("continue? [y/N]", b"y\n"),
+                ("anything else aborts:", answer),
+            ],
+        );
+        assert!(
+            run.stderr.contains("email address: editor@example.org"),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(run.success, accepted, "{}\n{}", run.screen, run.stderr);
+        assert_eq!(
+            run.screen.contains("not published"),
+            !accepted,
+            "{}",
+            run.screen
+        );
+        assert_eq!(
+            run.screen
+                .contains("create a PRIVATE repo named rtk-pipeline-varrock-notes"),
+            accepted,
+            "{}",
+            run.screen,
+        );
+    }
+}
+
+#[test]
+fn private_publish_rechecks_repository_visibility_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (initial, confirmed, writes) in [
+        ("public", "public", None),
+        ("internal", "internal", None),
+        ("unknown", "private", None),
+        ("private", "public", None),
+        ("private", "unknown", None),
+        ("private", "private", Some("edit\npipeline\nreadme\n")),
+        ("missing", "private", Some("create\npipeline\nreadme\n")),
+        ("missing", "public", Some("create\n")),
+    ] {
+        let home = Home::with_pipeline("[pipeline]\nname = \"tidy\"\nextends = \"rtk:default\"\n");
+        let stub = home.write(
+            "bin/gh",
+            r#"#!/bin/sh
+case "$*" in
+  '--version') exit 0 ;;
+  'api user --jq .login') printf '%s\n' fixture-owner ;;
+  'api repos/fixture-owner/rtk-pipeline-tidy --jq .name') printf '%s\n' rtk-pipeline-tidy ;;
+  'api repos/fixture-owner/rtk-pipeline-tidy --include --jq .visibility')
+    if [ -f checked ]; then
+      visibility=$CONFIRMED_VISIBILITY
+    else
+      : > checked
+      visibility=$INITIAL_VISIBILITY
+    fi
+    case "$visibility" in
+      missing) printf 'HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n\r\n{}\n'; exit 1 ;;
+      unknown) printf 'HTTP/2.0 503 Service Unavailable\n\r\n'; exit 1 ;;
+      *) printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n%s\n' "$visibility" ;;
+    esac ;;
+  'api repos/fixture-owner/rtk-pipeline-tidy/contents/'*) printf '%s\n' fixture-sha ;;
+  'repo create rtk-pipeline-tidy --private --description '*) printf '%s\n' create >> writes ;;
+  'repo edit fixture-owner/rtk-pipeline-tidy --description '*) printf '%s\n' edit >> writes ;;
+  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/pipeline.toml '*) printf '%s\n' pipeline >> writes ;;
+  'api -X PUT repos/fixture-owner/rtk-pipeline-tidy/contents/README.md '*) printf '%s\n' readme >> writes ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).expect("stub gh");
+        let mut command = home.command(&["pipeline", "share", "publish"]);
+        command
+            .env("PATH", stub.parent().expect("stub bin"))
+            .env("INITIAL_VISIBILITY", initial)
+            .env("CONFIRMED_VISIBILITY", confirmed);
+        let confirmation = if initial == "missing" {
+            "Create private repo fixture-owner/rtk-pipeline-tidy?"
+        } else {
+            "Update repo fixture-owner/rtk-pipeline-tidy? [y/N]"
+        };
+        let run = common::tty::run_answering(
+            command,
+            b"",
+            &[
+                ("no discovery", b"2"),
+                ("continue? [y/N]", b"y\n"),
+                (confirmation, b"y\n"),
+            ],
+        );
+        assert_eq!(
+            run.success,
+            confirmed == "private" && matches!(initial, "private" | "missing"),
+            "{initial} -> {confirmed}\n{}\n{}",
+            run.screen,
+            run.stderr
+        );
+        assert_eq!(
+            home.read("project/writes").as_deref(),
+            writes,
+            "{initial} -> {confirmed}"
+        );
+        if !run.success {
+            assert!(
+                run.stderr
+                    .contains("Cannot verify that fixture-owner/rtk-pipeline-tidy is private")
+            );
+        }
+    }
+}
