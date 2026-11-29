@@ -134,9 +134,10 @@ fn build_phpunit_summary(output: &str, failures: &[Vec<String>]) -> String {
     // PHPUnit separates failures (assertion mismatches) from errors (thrown
     // exceptions); report them distinctly rather than lumping under "failures".
     // Output cut off before the `Tests:` footer has no counts to report.
-    let mut result = if counts.tests == 0 {
+    let mut result = if !failures.is_empty() && counts.tests + counts.failures + counts.errors == 0
+    {
         format!(
-            "PHPUnit: {} failures listed, no summary line",
+            "PHPUnit: {} failures or errors listed, no summary line",
             failures.len()
         )
     } else {

@@ -135,13 +135,17 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
     let mut failed = 0;
     let mut skipped = 0;
     let mut failures = Vec::new();
+    // Counts from several suites are not summed (a runner may print suite and overall
+    // totals), so the largest is shown, and called a floor once 2 non-zero ones were seen.
+    let mut passed_counts = 0;
+    let mut failed_counts = 0;
 
     for line in output.lines() {
         let lower = line.to_lowercase();
         if lower.contains("passed") || lower.contains("✓") || lower.contains("ok") {
-            // Try to extract number
             if let Some(n) = extract_number(&lower, "passed") {
-                passed = n;
+                passed = passed.max(n);
+                passed_counts += usize::from(n > 0);
             } else {
                 passed += 1;
             }
@@ -151,6 +155,7 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
             let count = extract_number(&lower, "failed");
             if let Some(n) = count {
                 failed = failed.max(n);
+                failed_counts += usize::from(n > 0);
             }
             if count != Some(0) {
                 failures.push(line.to_string());
@@ -163,9 +168,14 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
         }
     }
 
-    result.push(format!("   [ok] {} passed", passed));
+    let floor = |counts: usize| if counts > 1 { "at least " } else { "" };
+    result.push(format!("   [ok] {}{} passed", floor(passed_counts), passed));
     if failed > 0 {
-        result.push(format!("   [FAIL] {} failed", failed));
+        result.push(format!(
+            "   [FAIL] {}{} failed",
+            floor(failed_counts),
+            failed
+        ));
     }
     if skipped > 0 {
         result.push(format!("   skip {} skipped", skipped));
