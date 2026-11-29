@@ -566,6 +566,7 @@ case "$2" in
     TZ=UTC touch -t "$TRX_FILESYSTEM_TICK" mixed/current.trx
     printf '%s\n' '<TestRun><Counters total="2" passed="2" failed="0"/></TestRun>' > mixed/untimed.trx
     TZ=UTC touch -t "$TRX_FILESYSTEM_TICK" mixed/untimed.trx
+    printf 'Results File: %s/mixed/current.trx\n' "$PWD"
     ;;
   stale) ;;
   *) exit 91 ;;

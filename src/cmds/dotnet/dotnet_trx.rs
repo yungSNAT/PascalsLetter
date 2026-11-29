@@ -229,6 +229,7 @@ fn read_trx_report(path: &Path, run: Option<&TrxRun>) -> Option<TrxReport> {
         let current = if let Some((start, finish)) = bounds {
             finish >= start && Timestamp::try_from(run.started_at).is_ok_and(|at| start >= at)
         } else {
+            // A logger can announce paths outside the directories known before launch.
             run.changed(path, &content)
                 .unwrap_or_else(|| modified.is_some_and(|mtime| mtime >= run.started_at))
         };

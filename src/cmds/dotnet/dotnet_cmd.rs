@@ -516,14 +516,10 @@ fn merge_test_summary_from_trx(
     run: &dotnet_trx::TrxRun,
 ) -> binlog::TestSummary {
     let trx_summary = trx_results_dir
-        .filter(|(_, isolated)| *isolated)
-        .and_then(|(dir, _)| dotnet_trx::parse_trx_files_in_dir(dir, None))
-        .or_else(|| parse_reported_trx_files(reported_trx_paths, run))
-        .or_else(|| {
-            trx_results_dir
-                .filter(|(_, isolated)| !*isolated)
-                .and_then(|(dir, _)| dotnet_trx::parse_trx_files_in_dir(dir, Some(run)))
+        .and_then(|(dir, isolated)| {
+            dotnet_trx::parse_trx_files_in_dir(dir, (!isolated).then_some(run))
         })
+        .or_else(|| parse_reported_trx_files(reported_trx_paths, run))
         .or_else(|| fallback_trx_dir.and_then(|dir| run.latest_in_dir(dir)));
 
     let Some(trx_summary) = trx_summary else {
