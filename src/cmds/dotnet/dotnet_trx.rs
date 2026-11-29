@@ -100,7 +100,7 @@ fn parse_trx_time_bounds(content: &str) -> Option<(Timestamp, Timestamp)> {
             Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "Times" => {
                 let start = extract_attr_value(&e, "start")?.parse().ok()?;
                 let finish = extract_attr_value(&e, "finish")?.parse().ok()?;
-                return Some((start, finish));
+                return (finish >= start).then_some((start, finish));
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -115,7 +115,7 @@ pub(super) struct TrxRun {
 
 struct TrxDirectory {
     path: PathBuf,
-    reports: HashMap<OsString, Option<[u8; 32]>>,
+    reports: Option<HashMap<OsString, Option<[u8; 32]>>>,
 }
 
 struct TrxReport {
@@ -126,7 +126,13 @@ struct TrxReport {
 
 impl TrxRun {
     pub(super) fn start<'a>(directories: impl IntoIterator<Item = &'a Path>) -> Self {
-        let previous = directories.into_iter().filter_map(snapshot).collect();
+        let previous = directories
+            .into_iter()
+            .map(|dir| TrxDirectory {
+                path: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+                reports: snapshot(dir),
+            })
+            .collect();
         Self {
             started_at: SystemTime::now(),
             previous,
@@ -142,19 +148,24 @@ impl TrxRun {
     }
 
     fn changed(&self, path: &Path, content: &str) -> Option<bool> {
-        let path = fs::canonicalize(path).ok()?;
+        let Ok(path) = fs::canonicalize(path) else {
+            return Some(false);
+        };
         let parent = path.parent()?;
         let previous = self.previous.iter().find(|directory| {
             directory.path == parent
                 || fs::canonicalize(&directory.path).is_ok_and(|dir| dir == parent)
         })?;
-        match previous.reports.get(path.file_name()?) {
+        let Some(reports) = &previous.reports else {
+            return Some(false);
+        };
+        match reports.get(path.file_name()?) {
             None => Some(true),
             Some(Some(old)) => {
                 let current: [u8; 32] = Sha256::digest(content).into();
                 Some(current != *old)
             }
-            Some(None) => None,
+            Some(None) => Some(false),
         }
     }
 
@@ -185,7 +196,7 @@ fn trx_paths(dir: &Path) -> Option<impl Iterator<Item = PathBuf>> {
     )
 }
 
-fn snapshot(dir: &Path) -> Option<TrxDirectory> {
+fn snapshot(dir: &Path) -> Option<HashMap<OsString, Option<[u8; 32]>>> {
     let mut reports = HashMap::new();
     match fs::read_dir(dir) {
         Ok(entries) => {
@@ -209,10 +220,7 @@ fn snapshot(dir: &Path) -> Option<TrxDirectory> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(_) => return None,
     }
-    Some(TrxDirectory {
-        path: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
-        reports,
-    })
+    Some(reports)
 }
 
 fn read_trx_report(path: &Path, run: Option<&TrxRun>) -> Option<TrxReport> {
@@ -226,8 +234,8 @@ fn read_trx_report(path: &Path, run: Option<&TrxRun>) -> Option<TrxReport> {
     if let Some(run) = run {
         // Recorded run times take precedence over filesystem mtime. Some
         // writers omit Times, so compare against the pre-launch directory then.
-        let current = if let Some((start, finish)) = bounds {
-            finish >= start && Timestamp::try_from(run.started_at).is_ok_and(|at| start >= at)
+        let current = if let Some((start, _)) = bounds {
+            Timestamp::try_from(run.started_at).is_ok_and(|at| start >= at)
         } else {
             // A logger can announce paths outside the directories known before launch.
             run.changed(path, &content)
@@ -443,6 +451,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    const UNTIMED_TRX: &str = r#"<TestRun><Counters total="1" passed="1"/></TestRun>"#;
+
     /// Force a file's mtime instead of relying on write ordering: filesystem
     /// mtime granularity (1 s on some CI filesystems, 2 s on FAT) can make two
     /// files written microseconds apart indistinguishable.
@@ -453,6 +463,50 @@ mod tests {
             .expect("open for mtime")
             .set_modified(time)
             .expect("set mtime");
+    }
+
+    #[test]
+    fn trx_snapshot_unavailable_directory_does_not_admit_a_recent_untimed_report() {
+        let scratch = crate::core::test_isolation::tempdir();
+        let directory = scratch.path().join("TestResults");
+        fs::write(&directory, "not a directory").unwrap();
+        let run = TrxRun::start([directory.as_path()]);
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        let report = directory.join("example.trx");
+        fs::write(&report, UNTIMED_TRX).unwrap();
+        set_mtime(&report, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&report).is_none());
+    }
+
+    #[test]
+    fn trx_snapshot_unavailable_fingerprint_does_not_admit_a_recent_untimed_report() {
+        let directory = crate::core::test_isolation::tempdir();
+        let report = directory.path().join("example.trx");
+        fs::create_dir(&report).unwrap();
+        let run = TrxRun::start([directory.path()]);
+        fs::remove_dir(&report).unwrap();
+        fs::write(&report, UNTIMED_TRX).unwrap();
+        set_mtime(&report, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&report).is_none());
+    }
+
+    #[test]
+    fn trx_snapshot_accepts_a_new_report_with_inverted_times() {
+        let directory = crate::core::test_isolation::tempdir();
+        let report = directory.path().join("example.trx");
+        let run = TrxRun::start([directory.path()]);
+        fs::write(
+            &report,
+            r#"<TestRun><Times start="2023-11-14T22:13:21Z" finish="2023-11-14T22:13:20Z"/><Counters total="1" passed="1"/></TestRun>"#,
+        )
+        .unwrap();
+        set_mtime(&report, run.started_at - Duration::from_secs(2));
+        let summary = run
+            .parse_file(&report)
+            .expect("new TRX with unusable times");
+        assert_eq!(summary.passed, 1);
+        assert!(summary.duration_text.is_none());
     }
 
     #[test]
