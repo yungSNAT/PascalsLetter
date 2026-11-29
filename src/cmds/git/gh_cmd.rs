@@ -403,16 +403,35 @@ fn state_icon(state: &str) -> &'static str {
     }
 }
 
-fn should_passthrough_pr_view(extra_args: &[String]) -> bool {
-    extra_args
+fn should_passthrough_view(extra_args: &[String]) -> bool {
+    if extra_args
         .iter()
-        .any(|a| a == "--json" || a == "--jq" || a == "--web" || a == "--comments")
-}
+        .any(|arg| matches!(arg.as_str(), "--json" | "--jq" | "--web"))
+    {
+        return true;
+    }
 
-fn should_passthrough_issue_view(extra_args: &[String]) -> bool {
-    extra_args
-        .iter()
-        .any(|a| a == "--json" || a == "--jq" || a == "--web" || a == "--comments")
+    let tokens = arg_tokenizer::tokenize_grammar(extra_args, &view_takes_value, Dialect::Posix);
+    let options = arg_tokenizer::before_dashdash(&tokens);
+    let flag = options.iter().enumerate().rfind(|(_, flag)| {
+        matches!(
+            (flag.kind, flag.text),
+            (TokenKind::Long, "comments") | (TokenKind::Short, "c")
+        )
+    });
+    flag.is_some_and(|(index, flag)| {
+        let value = if flag.kind == TokenKind::Short {
+            // A value in the same cluster belongs to this switch only when '=' follows it.
+            options
+                .get(index + 1)
+                .filter(|next| next.source_index == flag.source_index && next.text == "=")
+                .and_then(|_| extra_args[flag.source_index].split_once('='))
+                .map(|(_, value)| value)
+        } else {
+            flag.attached
+        };
+        !matches!(value, Some("0" | "f" | "F" | "false" | "False" | "FALSE"))
+    })
 }
 
 fn should_passthrough_pr_status(args: &[String]) -> bool {
@@ -431,7 +450,7 @@ fn pr_status_json_fields() -> &'static str {
 fn view_pr(args: &[String], _verbose: u8) -> Result<i32> {
     // `gh pr view` without an identifier defaults to the PR for the current branch.
     let (pr_number_opt, extra_args) = split_identifier(args, &view_takes_value);
-    if should_passthrough_pr_view(&extra_args) {
+    if should_passthrough_view(&extra_args) {
         let mut base: Vec<&str> = vec!["pr", "view"];
         if let Some(id) = pr_number_opt.as_deref() {
             base.push(id);
@@ -792,7 +811,7 @@ fn format_issue_list(json: &Value) -> String {
 fn view_issue(args: &[String], _verbose: u8) -> Result<i32> {
     // Let gh emit its own error message when the identifier is missing rather than pre-rejecting.
     let (issue_number_opt, extra_args) = split_identifier(args, &view_takes_value);
-    if should_passthrough_issue_view(&extra_args) {
+    if should_passthrough_view(&extra_args) {
         let mut base: Vec<&str> = vec!["issue", "view"];
         if let Some(id) = issue_number_opt.as_deref() {
             base.push(id);
@@ -1655,34 +1674,46 @@ mod tests {
         );
     }
 
-    // --- should_passthrough_pr_view tests ---
+    // --- should_passthrough_view tests ---
 
     #[test]
-    fn test_should_passthrough_pr_view_json() {
-        assert!(should_passthrough_pr_view(&[
+    fn test_should_passthrough_view_json() {
+        assert!(should_passthrough_view(&[
             "--json".into(),
             "body,comments".into()
         ]));
     }
 
     #[test]
-    fn test_should_passthrough_pr_view_jq() {
-        assert!(should_passthrough_pr_view(&["--jq".into(), ".body".into()]));
+    fn test_should_passthrough_view_jq() {
+        assert!(should_passthrough_view(&["--jq".into(), ".body".into()]));
     }
 
     #[test]
-    fn test_should_passthrough_pr_view_web() {
-        assert!(should_passthrough_pr_view(&["--web".into()]));
+    fn test_should_passthrough_view_web() {
+        assert!(should_passthrough_view(&["--web".into()]));
     }
 
     #[test]
-    fn test_should_passthrough_pr_view_default() {
-        assert!(!should_passthrough_pr_view(&[]));
+    fn test_should_passthrough_view_default() {
+        assert!(!should_passthrough_view(&[]));
     }
 
     #[test]
-    fn test_should_passthrough_pr_view_comments() {
-        assert!(should_passthrough_pr_view(&["--comments".into()]));
+    fn test_should_passthrough_view_comments() {
+        for flag in ["--comments", "-c", "--comments=true", "-c=true"] {
+            assert!(should_passthrough_view(&[flag.into()]), "{flag}");
+        }
+        for flags in [
+            &["--comments=false"][..],
+            &["-c=false"],
+            &["-c", "--comments=false"],
+            &["--", "-c"],
+            &["--template", "-c"],
+        ] {
+            let args = flags.iter().map(|flag| (*flag).into()).collect::<Vec<_>>();
+            assert!(!should_passthrough_view(&args), "{flags:?}");
+        }
     }
 
     #[test]
@@ -1759,39 +1790,6 @@ mod tests {
         for n in 1..=5 {
             assert!(result.contains(&format!("  #{n} PR {n} ")), "{result}");
         }
-    }
-
-    // --- should_passthrough_issue_view tests ---
-
-    #[test]
-    fn test_should_passthrough_issue_view_comments() {
-        assert!(should_passthrough_issue_view(&["--comments".into()]));
-    }
-
-    #[test]
-    fn test_should_passthrough_issue_view_json() {
-        assert!(should_passthrough_issue_view(&[
-            "--json".into(),
-            "body,comments".into()
-        ]));
-    }
-
-    #[test]
-    fn test_should_passthrough_issue_view_jq() {
-        assert!(should_passthrough_issue_view(&[
-            "--jq".into(),
-            ".body".into()
-        ]));
-    }
-
-    #[test]
-    fn test_should_passthrough_issue_view_web() {
-        assert!(should_passthrough_issue_view(&["--web".into()]));
-    }
-
-    #[test]
-    fn test_should_passthrough_issue_view_default() {
-        assert!(!should_passthrough_issue_view(&[]));
     }
 
     // --- has_non_diff_format_flag tests ---
