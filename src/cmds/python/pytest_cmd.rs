@@ -1748,6 +1748,87 @@ ERROR test_ra.py::test_db - ConnectionError: db down
             "got: {result}"
         );
     }
+
+    // `--tb=line -rA`: FAILURES has no `___ name ___` headers, but PASSES does. A passing
+    // test's block is not a failure, and its title must not hide a same-named FAILED line.
+    #[test]
+    fn test_filter_pytest_line_traceback_passes_block_keeps_failed_ids() {
+        let output = r#".FF                                                                      [100%]
+=================================== FAILURES ===================================
+E   assert 2 == 3
+/home/user/project/b/test_two.py:2: assert 2 == 3
+E   assert 4 == 5
+/home/user/project/b/test_two.py:5: assert 4 == 5
+==================================== PASSES ====================================
+__________________________________ test_init ___________________________________
+----------------------------- Captured stdout call -----------------------------
+ready
+=========================== short test summary info ============================
+PASSED a/test_one.py::test_init
+FAILED b/test_two.py::test_init - assert 2 == 3
+FAILED b/test_two.py::test_other - assert 4 == 5
+2 failed, 1 passed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert!(
+            result.contains("[FAIL] b/test_two.py::test_init"),
+            "got: {result}"
+        );
+        assert!(
+            result.contains("[FAIL] b/test_two.py::test_other"),
+            "got: {result}"
+        );
+        assert!(!result.contains("[FAIL] test_init"), "got: {result}");
+    }
+
+    // `--tb=line -ra` prints an XPASSES block for an xpassed test with captured output.
+    #[test]
+    fn test_filter_pytest_line_traceback_xpasses_block_keeps_failed_ids() {
+        let output = r#"XF                                                                       [100%]
+=================================== FAILURES ===================================
+E   assert 2 == 3
+/home/user/project/b/test_two.py:2: assert 2 == 3
+=================================== XPASSES ====================================
+__________________________________ test_init ___________________________________
+----------------------------- Captured stdout call -----------------------------
+ready
+=========================== short test summary info ============================
+XPASS a/test_one.py::test_init - flaky
+FAILED b/test_two.py::test_init - assert 2 == 3
+1 failed, 1 xpassed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert!(
+            result.contains("[FAIL] b/test_two.py::test_init"),
+            "got: {result}"
+        );
+        assert!(!result.contains("[FAIL] test_init"), "got: {result}");
+    }
+
+    // `--xfail-tb` prints an XFAILURES block per expected failure; none is a failure.
+    #[test]
+    fn test_filter_pytest_xfailures_block_is_not_a_failure() {
+        let output = r#"xF                                                                       [100%]
+=================================== FAILURES ===================================
+__________________________________ test_real ___________________________________
+t.py:6: in test_real
+    assert 0
+E   assert 0
+=================================== XFAILURES ==================================
+__________________________________ test_known __________________________________
+t.py:3: in test_known
+    assert 0
+E   assert 0
+=========================== short test summary info ============================
+XFAIL t.py::test_known - known bug
+FAILED t.py::test_real - assert 0
+1 failed, 1 xfailed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 1, "got: {result}");
+        assert!(result.contains("[FAIL] test_real"), "got: {result}");
+        assert!(!result.contains("[FAIL] test_known"), "got: {result}");
+    }
 }
 
 #[cfg(test)]
