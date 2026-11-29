@@ -114,7 +114,6 @@ pub(super) struct TrxRun {
 
 struct TrxDirectory {
     path: PathBuf,
-    resolved: bool,
     configured_paths: Vec<PathBuf>,
     reports: Option<HashMap<PathBuf, Option<[u8; 32]>>>,
 }
@@ -131,16 +130,16 @@ impl TrxRun {
         for dir in directories {
             let configured = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
             let canonical = fs::canonicalize(&configured).ok();
-            let resolved = canonical.is_some();
-            let path = canonical.unwrap_or_else(|| configured.clone());
+            let path = canonical
+                .clone()
+                .unwrap_or_else(|| unresolved_directory_location(&configured));
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
                 record.configured_paths.push(configured);
                 continue;
             }
-            let reports = snapshot(&path);
+            let reports = snapshot(canonical.as_deref().unwrap_or(&configured));
             previous.push(TrxDirectory {
                 path,
-                resolved,
                 configured_paths: vec![configured],
                 reports,
             });
@@ -180,26 +179,24 @@ impl TrxRun {
         let mut direct_snapshot = false;
         let mut current: Option<[u8; 32]> = None;
         for directory in &self.previous {
-            if directory.resolved {
-                for configured in &directory.configured_paths {
-                    if let Ok(resolved) = fs::canonicalize(configured)
-                        && contains(&resolved)
-                    {
-                        let direct = reported_dir.as_deref() == Some(configured.as_path());
-                        if resolved == directory.path {
-                            direct_snapshot |=
-                                direct || reported_dir.as_deref() == Some(resolved.as_path());
-                        } else if direct {
-                            return Some(false);
-                        } else {
-                            retargeted = true;
-                        }
-                    }
+            for configured in &directory.configured_paths {
+                let Ok(resolved) = fs::canonicalize(configured) else {
+                    continue;
+                };
+                if !contains(&resolved) {
+                    continue;
+                }
+                let direct = reported_dir.as_deref() == Some(configured.as_path());
+                if resolved == directory.path {
+                    direct_snapshot |=
+                        direct || reported_dir.as_deref() == Some(resolved.as_path());
+                } else if direct {
+                    return Some(false);
+                } else {
+                    retargeted = true;
                 }
             }
-            let owns_entry = contains(&directory.path)
-                || (!directory.resolved
-                    && fs::canonicalize(&directory.path).is_ok_and(|dir| contains(&dir)));
+            let owns_entry = contains(&directory.path);
             known |= owns_entry;
             let Some(reports) = &directory.reports else {
                 if owns_entry {
@@ -261,6 +258,19 @@ fn trx_paths(dir: &Path) -> Option<impl Iterator<Item = PathBuf>> {
             .map(|entry| entry.path())
             .filter(|path| is_trx(path)),
     )
+}
+
+fn unresolved_directory_location(path: &Path) -> PathBuf {
+    // A test runner can create its results tree. Keep the location under the
+    // nearest existing parent so a new alias cannot inherit an empty snapshot.
+    path.ancestors()
+        .skip(1)
+        .find_map(|ancestor| {
+            let parent = fs::canonicalize(ancestor).ok()?;
+            let suffix = path.strip_prefix(ancestor).ok()?;
+            Some(parent.join(suffix))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn snapshot(dir: &Path) -> Option<HashMap<PathBuf, Option<[u8; 32]>>> {
