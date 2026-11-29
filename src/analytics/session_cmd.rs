@@ -473,6 +473,7 @@ mod tests {
     use super::*;
     use crate::core::tracking::program_name;
     use crate::discover::provider::ExtractedCommand;
+    use crate::discover::registry::{compile_exclude_patterns, normalize_transparent_prefixes};
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -877,54 +878,73 @@ mod tests {
         tmp
     }
 
+    /// [`bash_program`] with no hook exclusions or prefixes.
+    fn program(command: &str) -> String {
+        bash_program(command, &[], &[])
+    }
+
+    #[test]
+    fn test_bash_program_follows_the_hooks_exclusions_and_prefixes() {
+        // An excluded `cat` runs as typed, so RTK records nothing under `read` for it.
+        let excluded = compile_exclude_patterns(&["cat".to_string()]);
+        assert_eq!(bash_program("cat src/main.rs", &excluded, &[]), "cat");
+        assert_eq!(bash_program("head -20 src/main.rs", &excluded, &[]), "read");
+        let prefixes = normalize_transparent_prefixes(&["shadowenv exec --".to_string()]);
+        assert_eq!(
+            bash_program("shadowenv exec -- git status", &[], &prefixes),
+            "git"
+        );
+        assert_eq!(program("shadowenv exec -- git status"), "shadowenv");
+    }
+
     #[test]
     fn test_bash_program_skips_cd_and_rtk() {
-        assert_eq!(bash_program("cd app && cargo test"), "cargo");
-        assert_eq!(bash_program("rtk git status"), "git");
-        assert_eq!(bash_program("FOO=1 pytest -q"), "pytest");
-        assert_eq!(bash_program("cd app"), "(none)");
-        assert_eq!(bash_program(""), "(none)");
+        assert_eq!(program("cd app && cargo test"), "cargo");
+        assert_eq!(program("rtk git status"), "git");
+        assert_eq!(program("FOO=1 pytest -q"), "pytest");
+        assert_eq!(program("cd app"), "(none)");
+        assert_eq!(program(""), "(none)");
     }
 
     #[test]
     fn test_bash_program_names_a_rewritten_program_as_rtk_records_it() {
         // The log keeps the command as typed; RTK's tracking keeps the name it
         // ran it as (`rtk read`, `rtk rg`), so both sides must key on that.
-        assert_eq!(bash_program("cat src/main.rs"), "read");
-        assert_eq!(bash_program("head -20 src/main.rs"), "read");
-        assert_eq!(bash_program("tail -20 src/main.rs"), "read");
-        assert_eq!(bash_program("rg foo src"), "rg");
+        assert_eq!(program("cat src/main.rs"), "read");
+        assert_eq!(program("head -20 src/main.rs"), "read");
+        assert_eq!(program("tail -20 src/main.rs"), "read");
+        assert_eq!(program("rg foo src"), "rg");
         assert_eq!(program_name("rtk read"), "read");
         assert_eq!(program_name("rtk rg"), "rg");
     }
 
     #[test]
     fn test_bash_program_reads_quoted_assignments() {
-        assert_eq!(bash_program("MSG=\"hello world\" cargo test"), "cargo");
+        assert_eq!(program("MSG=\"hello world\" cargo test"), "cargo");
         assert_eq!(
-            bash_program("GH_TOKEN=\"$(gh auth token -u X || echo none)\" gh api y"),
+            program("GH_TOKEN=\"$(gh auth token -u X || echo none)\" gh api y"),
             "gh"
         );
-        assert_eq!(bash_program("FOO='a b' cargo test"), "cargo");
+        assert_eq!(program("FOO='a b' cargo test"), "cargo");
     }
 
     #[test]
     fn test_bash_program_reads_past_newlines_comments_and_subshells() {
-        assert_eq!(bash_program("cd app\ncargo test"), "cargo");
-        assert_eq!(bash_program("# build\ncargo build"), "cargo");
-        assert_eq!(bash_program("(cd x && make)"), "make");
+        assert_eq!(program("cd app\ncargo test"), "cargo");
+        assert_eq!(program("# build\ncargo build"), "cargo");
+        assert_eq!(program("(cd x && make)"), "make");
     }
 
     #[test]
     fn test_bash_program_skips_only_comment_lines() {
         // A program whose name starts with `#` is not a comment.
-        assert_eq!(bash_program("./#tool && cargo build"), "#tool");
+        assert_eq!(program("./#tool && cargo build"), "#tool");
     }
 
     #[test]
     fn test_bash_program_names_a_wrapped_rewrite_after_its_wrapper() {
         // The shell runs `timeout 60 rtk cargo test`, so RTK records `rtk cargo test`.
-        assert_eq!(bash_program("timeout 60 cargo test"), "cargo");
+        assert_eq!(program("timeout 60 cargo test"), "cargo");
     }
 
     #[test]
