@@ -309,6 +309,17 @@ fn filter_migrate_dev(output: &str) -> String {
 
 /// Filter migrate status output
 fn filter_migrate_status(output: &str) -> String {
+    // Prisma exits 0 only when the history is up to date, and then prints how many
+    // migrations it found instead of listing them.
+    if output.contains("Database schema is up to date!") {
+        let found = output
+            .lines()
+            .find(|line| line.contains("found in prisma/migrations"))
+            .and_then(extract_number)
+            .unwrap_or(0);
+        return format!("Migrations: {found} applied, 0 pending");
+    }
+
     let mut applied_count = 0;
     let mut pending_count = 0;
     let mut latest_migration = String::new();
