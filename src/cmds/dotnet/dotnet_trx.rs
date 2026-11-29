@@ -247,6 +247,7 @@ impl TrxRun {
             })
         };
         for directory in &self.previous {
+            let mut through_stable_entry = reported_locations.contains(&directory.path);
             for configured in &directory.configured_paths {
                 if configured.entries.iter().any(|entry| {
                     (reported_locations.contains(&entry.anchor)
@@ -265,16 +266,11 @@ impl TrxRun {
                     .as_deref()
                     .is_some_and(|dir| dir.starts_with(&configured.path));
                 if resolved == directory.path {
-                    if under(&resolved)
-                        && (direct_path
-                            || configured
-                                .entries
-                                .iter()
-                                .any(|entry| reported_locations.contains(&entry.name))
-                            || reported_locations.contains(&resolved))
-                    {
-                        stable_routes.push(resolved);
-                    }
+                    through_stable_entry |= direct_path
+                        || configured
+                            .entries
+                            .iter()
+                            .any(|entry| reported_locations.contains(&entry.name));
                 } else if direct_path {
                     return Some(false);
                 } else if under(&resolved) {
@@ -285,12 +281,15 @@ impl TrxRun {
                 unavailable_location |= under(&directory.path);
                 continue;
             };
+            let stable_route = through_stable_entry && under(&directory.path);
+            if stable_route {
+                stable_routes.push(directory.path.clone());
+            }
             if reports.unavailable.iter().any(|dir| under(dir)) {
                 unavailable_location = true;
             } else if is_trx(&canonical) {
                 known_location |= parent == directory.path
-                    || ((reported_locations.contains(&directory.path)
-                        || stable_routes.contains(&directory.path))
+                    || (stable_route
                         && parent.starts_with(&directory.path)
                         && parent
                             .ancestors()
@@ -1194,6 +1193,40 @@ mod tests {
         fs::write(&current, UNTIMED_TRX).unwrap();
         set_mtime(&current, run.started_at - Duration::from_secs(2));
         assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_keeps_a_projected_route_independent_of_a_moved_alias() {
+        let root = crate::core::test_isolation::tempdir();
+        let stable = root.path().join("stable");
+        let original = root.path().join("original");
+        let alias = root.path().join("TestResults");
+        fs::create_dir_all(stable.join("nested")).unwrap();
+        fs::create_dir(&original).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let configured = root.path().join("missing/../stable");
+        let rewritten = stable.join("nested/rewritten.trx");
+        fs::write(&rewritten, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([configured.as_path(), alias.as_path()]);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&stable, &alias).unwrap();
+        let current = stable.join("nested/current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        fs::write(
+            &rewritten,
+            r#"<TestRun><Counters total="2" passed="2"/></TestRun>"#,
+        )
+        .unwrap();
+        for path in [&current, &rewritten] {
+            set_mtime(path, run.started_at - Duration::from_secs(2));
+        }
+
+        let passed = |path: &Path| run.parse_file(path).map(|report| report.passed);
+        assert_eq!([passed(&current), passed(&rewritten)], [Some(1), Some(2)]);
+        assert_eq!(passed(&alias.join("nested/current.trx")), None);
+        assert_eq!(passed(&alias.join("nested/rewritten.trx")), None);
     }
 
     #[cfg(unix)]
