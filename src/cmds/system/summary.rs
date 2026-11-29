@@ -378,6 +378,29 @@ mod tests {
             result.contains(&"   [FAIL] 1 failed".to_string()),
             "{result:?}"
         );
+        // 8 passed across the 2 suites; the largest single count is a floor, not a total.
+        assert!(
+            result.contains(&"   [ok] at least 5 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_marks_counts_from_several_suites_as_a_floor() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: FAILED. 3 passed; 1 failed\n\
+             test result: FAILED. 1 passed; 2 failed",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   [ok] at least 3 passed".to_string()),
+            "{result:?}"
+        );
+        assert!(
+            result.contains(&"   [FAIL] at least 2 failed".to_string()),
+            "{result:?}"
+        );
     }
 
     #[test]

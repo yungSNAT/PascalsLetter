@@ -426,10 +426,16 @@ Tests: 1, Assertions: 0, Errors: 1."#;
             "There was 1 failure:\n\n1) CartTest::testTotal\nTotals did not match.\n",
         );
         assert!(
-            result.starts_with("PHPUnit: 1 failures listed, no summary line\n"),
+            result.starts_with("PHPUnit: 1 failures or errors listed, no summary line\n"),
             "got: {}",
             result
         );
+    }
+
+    #[test]
+    fn test_phpunit_footer_with_zero_tests_keeps_the_failure_count() {
+        let result = filter_phpunit_output("FAILURES!\nTests: 0, Assertions: 0, Failures: 2.\n");
+        assert_eq!(result, "PHPUnit: 0 tests, 0 assertions, 2 failures");
     }
 }
 
