@@ -3917,7 +3917,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
 
     // Detect list-mode flags
     let has_list_flag = tokens.iter().any(|t| match t.kind {
-        TokenKind::Short => matches!(t.text, "a" | "r"),
+        TokenKind::Short => matches!(t.text, "a" | "l" | "r"),
         TokenKind::Long => matches!(
             t.text,
             "all"
@@ -3933,6 +3933,12 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         ),
         _ => false,
     });
+
+    // Output whose shape the user chose (`--format`, `--sort`, `--column`) is printed as git
+    // prints it: re-indenting or reordering it would break a script reading it.
+    let keeps_git_layout = tokens
+        .iter()
+        .any(|t| t.kind == TokenKind::Long && matches!(t.text, "column" | "format" | "sort"));
 
     // Detect positional arguments (not flags) — indicates branch creation. A value consumed by
     // a preceding flag (e.g. -u/--set-upstream-to's upstream ref) is that flag's value, not an
@@ -3994,15 +4000,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     }
 
     // List mode: show compact branch list
-    let mut cmd = git_cmd(global_args);
-    cmd.arg("branch");
-    if !has_list_flag {
-        cmd.arg("-a");
-    }
-    cmd.arg("--no-color");
-    for arg in args {
-        cmd.arg(arg);
-    }
+    let mut cmd = branch_list_cmd(args, global_args);
 
     let result = exec_capture(&mut cmd).context("Failed to run git branch")?;
 
@@ -4019,9 +4017,20 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         return Ok(result.exit_code);
     }
 
-    let filtered = filter_branch_output(&result.stdout);
-    let filtered = never_worse(&result.stdout, &filtered).to_string();
-    println!("{}", filtered);
+    let filtered = if keeps_git_layout {
+        result.stdout.clone()
+    } else {
+        never_worse(&result.stdout, &filter_branch_output(&result.stdout)).to_string()
+    };
+    // git prints nothing for a repository with no branches yet; neither does rtk.
+    // git's own listing already ends in a newline.
+    if !filtered.is_empty() {
+        if filtered.ends_with('\n') {
+            print!("{filtered}");
+        } else {
+            println!("{filtered}");
+        }
+    }
 
     timer.track(
         &tracked,
@@ -4031,6 +4040,14 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     );
 
     Ok(0)
+}
+
+/// Plain `git branch` lists local branches only, so `-a` is never added for the user.
+fn branch_list_cmd(args: &[String], global_args: &[String]) -> Command {
+    let mut cmd = git_cmd(global_args);
+    cmd.arg("branch").arg("--no-color");
+    cmd.args(args);
+    cmd
 }
 
 fn filter_branch_output(output: &str) -> String {
@@ -4063,7 +4080,10 @@ fn filter_branch_output(output: &str) -> String {
     }
 
     let mut result = Vec::new();
-    result.push(format!("* {}", current));
+    // An orphan branch before its first commit is not listed: no current line.
+    if !current.is_empty() {
+        result.push(format!("* {}", current));
+    }
 
     if !local.is_empty() {
         for b in &local {
@@ -6067,6 +6087,21 @@ mod tests {
             "a Latin-1 .pck is not valid UTF-8, so it must pass through byte-identically \
              (exact recovery is impossible once transcoded)"
         );
+    }
+
+    #[test]
+    fn branch_list_cmd_does_not_add_all_flag_for_plain_branch() {
+        let cmd = branch_list_cmd(&[], &[]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["branch", "--no-color"]);
+    }
+
+    #[test]
+    fn branch_list_cmd_keeps_the_users_list_flags() {
+        let user = vec!["-a".to_string()];
+        let cmd = branch_list_cmd(&user, &[]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["branch", "--no-color", "-a"]);
     }
 
     #[test]
