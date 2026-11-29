@@ -3903,6 +3903,12 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         _ => false,
     });
 
+    // Output whose shape the user chose (`--format`, `--sort`, `--column`) is printed as git
+    // prints it: re-indenting or reordering it would break a script reading it.
+    let keeps_git_layout = tokens
+        .iter()
+        .any(|t| t.kind == TokenKind::Long && matches!(t.text, "column" | "format" | "sort"));
+
     // Detect positional arguments (not flags) — indicates branch creation. A value consumed by
     // a preceding flag (e.g. -u/--set-upstream-to's upstream ref) is that flag's value, not an
     // independent positional branch name, so linked tokens are excluded.
@@ -3980,10 +3986,13 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         return Ok(result.exit_code);
     }
 
-    let filtered = filter_branch_output(&result.stdout);
-    let filtered = never_worse(&result.stdout, &filtered).to_string();
+    let filtered = if keeps_git_layout {
+        result.stdout.clone()
+    } else {
+        never_worse(&result.stdout, &filter_branch_output(&result.stdout)).to_string()
+    };
     // git prints nothing for a repository with no branches yet; neither does rtk.
-    // The raw listing kept by `never_worse` already ends in a newline.
+    // git's own listing already ends in a newline.
     if !filtered.is_empty() {
         if filtered.ends_with('\n') {
             print!("{filtered}");
