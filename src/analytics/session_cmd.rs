@@ -155,12 +155,14 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 
 /// The program a Bash call's output is credited to: the first part of its
 /// chain, across lines and subshells, that runs something other than `cd`, so
-/// `cd app && cargo test` is cargo. A part is named as RTK records it (`cat f`
-/// is `read`, for `rtk read`) only when the whole command's rewrite, split the
-/// same way, has the part's own rewrite at the same position; any other part,
-/// and every part when the 2 splits differ in length, is named as typed. A
-/// substitution in the program's place is named `(substitution)`. `excluded`
-/// and `prefixes` are the hook's, compiled and normalised.
+/// `cd app && cargo test` is cargo. The chain is split with its line
+/// continuations collapsed, as bash joins the lines. A part is named as RTK
+/// records it (`cat f` is `read`, for `rtk read`) only when the whole command's
+/// rewrite, split the same way, has the part's own rewrite at the same
+/// position; any other part, and every part when the 2 splits differ in
+/// length, is named as typed. A substitution in the program's place is named
+/// `(substitution)`. `excluded` and `prefixes` are the hook's, compiled and
+/// normalised.
 fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
     let blank = |text: &str| blank_substitutions(&blank_comments(text).code);
     // The hook defers an unattestable command (a substitution among them) unrewritten.
@@ -168,12 +170,9 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
         .then(|| rewrite_command_precompiled(command, excluded, prefixes))
         .flatten()
         .map(|whole| blank(&whole));
-    // Split the text the rewrite split: its line continuations collapsed first.
-    let code = if hooked.is_some() {
-        blank(&collapse_line_continuations(command))
-    } else {
-        blank(command)
-    };
+    // Split the text the rewrite split, its line continuations collapsed as bash
+    // joins the lines, whether or not the hook rewrites it.
+    let code = blank(&collapse_line_continuations(command));
     let parts = split_for_permissions(&code);
     let hooked_parts = hooked
         .as_deref()
