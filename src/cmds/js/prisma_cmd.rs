@@ -448,18 +448,22 @@ import { PrismaClient } from '@prisma/client'
     }
 
     #[test]
-    fn test_filter_migrate_status_reads_a_timestamp_at_end_of_line() {
-        // The migration id ran to the end of the line, so there was no whitespace to find and
-        // the hardcoded fallback of 20 sliced past it -- a panic, which aborts in release and
-        // takes the user's whole command output with it.
-        let output = "Migration could not be applied at 2024-01-01T12:00:00";
-        let result = filter_migrate_status(output);
-        assert!(result.contains("2024-01-01T12:00:00"), "{result}");
+    fn test_filter_migrate_status_passes_a_line_ending_in_an_id_through() {
+        // Without `Database schema is up to date!` the output passes through whole,
+        // including an id at the end of a line or one ending in a multibyte character.
+        for output in [
+            "Migration could not be applied at 2024-01-01T12:00:00",
+            "1 migration applied 20240101_café",
+        ] {
+            assert_eq!(filter_migrate_status(output), output);
+        }
+    }
 
-        // A multibyte character after the id must not split mid-char either.
-        let output = "1 migration applied 20240101_café";
-        let result = filter_migrate_status(output);
-        assert!(result.contains("20240101_café"), "{result}");
+    #[test]
+    fn test_filter_migrate_status_passes_a_count_it_cannot_read_through() {
+        // The count is repeated only from Prisma's `found in prisma/migrations` line.
+        let output = "3 migrations found in db/migrations\n\nDatabase schema is up to date!";
+        assert_eq!(filter_migrate_status(output), output);
     }
 
     #[test]
