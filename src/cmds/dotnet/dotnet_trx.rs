@@ -904,6 +904,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn trx_snapshot_rejects_a_retargeted_route_that_leaves_the_destination() {
+        let scratch = crate::core::test_isolation::tempdir();
+        let original = scratch.path().join("original");
+        let replacement = scratch.path().join("replacement");
+        let external = scratch.path().join("external");
+        let alias = scratch.path().join("results");
+        for dir in [&original, &replacement, &external] {
+            fs::create_dir(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let run = TrxRun::start([alias.as_path()]);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        std::os::unix::fs::symlink(&external, replacement.join("nested")).unwrap();
+        let current = external.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at + Duration::from_secs(2));
+        assert!(run.parse_file(&alias.join("nested/current.trx")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn trx_snapshot_requires_freshness_for_new_links_to_external_reports() {
         let scratch = crate::core::test_isolation::tempdir();
         let results = scratch.path().join("results");
@@ -1175,6 +1198,34 @@ mod tests {
         );
         set_mtime(&prior, run.started_at + Duration::from_secs(2));
         assert!(run.parse_file(&configured.join("prior.trx")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_rejects_an_alternate_spelling_of_a_moved_unresolved_alias() {
+        let root = crate::core::test_isolation::tempdir();
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let results = replacement.join("results");
+        let alias = root.path().join("alias");
+        fs::create_dir_all(original.join("results")).unwrap();
+        fs::create_dir_all(&results).unwrap();
+        fs::create_dir(root.path().join("detour")).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let configured = alias.join("missing/../results");
+        let run = TrxRun::start([configured.as_path(), results.as_path()]);
+
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&replacement, &alias).unwrap();
+        fs::create_dir(replacement.join("missing")).unwrap();
+        let current = results.join("current.trx");
+        fs::write(&current, UNTIMED_TRX).unwrap();
+        set_mtime(&current, run.started_at - Duration::from_secs(2));
+        assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+        let alternate = root
+            .path()
+            .join("detour/../alias/missing/../results/current.trx");
+        assert!(run.parse_file(&alternate).is_none());
     }
 
     #[test]
