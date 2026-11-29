@@ -915,6 +915,18 @@ mod tests {
     }
 
     #[test]
+    fn test_bash_program_skips_only_comment_lines() {
+        // A program whose name starts with `#` is not a comment.
+        assert_eq!(bash_program("./#tool && cargo build"), "#tool");
+    }
+
+    #[test]
+    fn test_bash_program_names_a_wrapped_rewrite_after_its_wrapper() {
+        // The shell runs `timeout 60 rtk cargo test`, so RTK records `rtk cargo test`.
+        assert_eq!(bash_program("timeout 60 cargo test"), "cargo");
+    }
+
+    #[test]
     fn test_tally_breakdown_counts_array_form_bash_output_under_its_program() {
         let log = log_file(&[
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Bash","input":{"command":"git log"}},{"type":"tool_use","id":"a2","name":"Bash","input":{}}]}}"#,
