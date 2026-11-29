@@ -747,6 +747,10 @@ mod tests {
                 .parse_file(&alias.join("current.trx"))
                 .is_none()
         );
+        let intermediate = scratch.path().join("nested");
+        fs::create_dir(&intermediate).unwrap();
+        let alternate_alias = intermediate.join("../TestResults/current.trx");
+        assert!(independently_known.parse_file(&alternate_alias).is_none());
         assert_eq!(independently_known.parse_file(&current).unwrap().passed, 1);
     }
 
