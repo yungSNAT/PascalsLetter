@@ -114,8 +114,14 @@ pub(super) struct TrxRun {
 
 struct TrxDirectory {
     path: PathBuf,
-    configured_paths: Vec<PathBuf>,
+    configured_paths: Vec<TrxRoute>,
     reports: Option<TrxSnapshot>,
+}
+
+struct TrxRoute {
+    path: PathBuf,
+    // Keep the launch-time entry even if its parents resolve elsewhere later.
+    entry: PathBuf,
 }
 
 #[derive(Default)]
@@ -135,28 +141,42 @@ impl TrxRun {
         let mut previous: Vec<TrxDirectory> = Vec::new();
         for dir in directories {
             let configured = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-            let canonical = fs::canonicalize(&configured).ok();
+            let entry = directory_entry_location(&configured);
+            let route = TrxRoute {
+                path: configured,
+                entry,
+            };
+            let canonical = fs::canonicalize(&route.path).ok();
+            let expected = if canonical.is_none() {
+                expected_directory_location(&route.entry)
+            } else {
+                None
+            };
             let path = canonical
-                .clone()
-                .unwrap_or_else(|| expected_directory_location(&configured));
+                .as_ref()
+                .or(expected.as_ref())
+                .unwrap_or(&route.entry)
+                .clone();
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
-                record.configured_paths.push(configured);
+                record.configured_paths.push(route);
                 continue;
             }
             let reports = if canonical.is_some() {
                 snapshot(&path)
-            } else {
-                snapshot(&configured).and_then(|reports| {
-                    if path == configured {
+            } else if expected.is_some() {
+                snapshot(&route.path).and_then(|reports| {
+                    if path == route.path {
                         Some(reports)
                     } else {
                         snapshot(&path)
                     }
                 })
+            } else {
+                None
             };
             previous.push(TrxDirectory {
                 path,
-                configured_paths: vec![configured],
+                configured_paths: vec![route],
                 reports,
             });
         }
@@ -215,17 +235,21 @@ impl TrxRun {
         };
         for directory in &self.previous {
             for configured in &directory.configured_paths {
-                let Ok(resolved) = fs::canonicalize(configured) else {
+                let Ok(resolved) = fs::canonicalize(&configured.path) else {
                     continue;
                 };
-                let direct = reported_locations.contains(&directory_entry_location(configured));
+                let direct = reported_dir
+                    .as_deref()
+                    .is_some_and(|dir| dir.starts_with(&configured.path))
+                    || reported_locations.contains(&configured.entry);
                 if resolved == directory.path {
                     if under(&resolved) && (direct || reported_locations.contains(&resolved)) {
                         stable_routes.push(resolved);
                     }
-                } else if direct {
-                    return Some(false);
                 } else if under(&resolved) {
+                    if direct {
+                        return Some(false);
+                    }
                     retargeted.push(resolved);
                 }
             }
@@ -323,22 +347,32 @@ fn directory_entry_location(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn expected_directory_location(path: &Path) -> PathBuf {
-    let entry = directory_entry_location(path);
-    if !entry.components().any(|part| part == Component::ParentDir) {
-        return entry;
-    }
-    // The existing prefix is canonical. The remaining components describe the
-    // location expected if the run creates ordinary directories.
+fn expected_directory_location(entry: &Path) -> Option<PathBuf> {
+    // Model missing components as ordinary directories and follow existing
+    // links before resolving any parent component.
     let mut expected = PathBuf::new();
     for part in entry.components() {
         if part == Component::ParentDir {
             expected.pop();
-        } else {
-            expected.push(part);
+            continue;
+        }
+        expected.push(part);
+        if !matches!(part, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&expected) {
+            Ok(info) if info.is_dir() => {}
+            Ok(info) if info.is_symlink() => {
+                expected = fs::canonicalize(&expected).ok()?;
+                if !expected.is_dir() {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return None,
         }
     }
-    expected
+    expected.is_absolute().then_some(expected)
 }
 
 fn snapshot(dir: &Path) -> Option<TrxSnapshot> {
