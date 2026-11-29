@@ -132,7 +132,7 @@ impl TrxRun {
             let canonical = fs::canonicalize(&configured).ok();
             let path = canonical
                 .clone()
-                .unwrap_or_else(|| unresolved_directory_location(&configured));
+                .unwrap_or_else(|| directory_entry_location(&configured));
             if let Some(record) = previous.iter_mut().find(|record| record.path == path) {
                 record.configured_paths.push(configured);
                 continue;
@@ -166,6 +166,12 @@ impl TrxRun {
         let reported_dir = path
             .parent()
             .map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let reported_locations: HashSet<_> = reported_dir
+            .as_deref()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .map(directory_entry_location)
+            .collect();
         let reported_parent = reported_dir
             .as_deref()
             .map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
@@ -174,6 +180,12 @@ impl TrxRun {
             .zip(path.file_name())
             .map(|(dir, name)| dir.join(name));
         let contains = |dir: &Path| dir == parent || reported_parent.as_deref() == Some(dir);
+        let under = |dir: &Path| {
+            canonical.starts_with(dir)
+                || reported_parent
+                    .as_ref()
+                    .is_some_and(|path| path.starts_with(dir))
+        };
         let mut known = false;
         let mut retargeted = false;
         let mut direct_snapshot = false;
@@ -183,23 +195,21 @@ impl TrxRun {
                 let Ok(resolved) = fs::canonicalize(configured) else {
                     continue;
                 };
-                if !contains(&resolved) {
-                    continue;
-                }
-                let direct = reported_dir.as_deref() == Some(configured.as_path());
+                let direct = reported_locations.contains(&directory_entry_location(configured));
                 if resolved == directory.path {
                     direct_snapshot |=
-                        direct || reported_dir.as_deref() == Some(resolved.as_path());
+                        contains(&resolved) && (direct || reported_locations.contains(&resolved));
                 } else if direct {
                     return Some(false);
                 } else {
-                    retargeted = true;
+                    retargeted |= under(&resolved);
                 }
             }
-            let owns_entry = contains(&directory.path);
-            known |= owns_entry;
+            // A new link in a snapshotted directory can name an older external file.
+            // An external target needs its own fingerprint or mtime evidence.
+            known |= parent == directory.path;
             let Some(reports) = &directory.reports else {
-                if owns_entry {
+                if contains(&directory.path) {
                     return Some(false);
                 }
                 continue;
@@ -260,9 +270,9 @@ fn trx_paths(dir: &Path) -> Option<impl Iterator<Item = PathBuf>> {
     )
 }
 
-fn unresolved_directory_location(path: &Path) -> PathBuf {
-    // A test runner can create its results tree. Keep the location under the
-    // nearest existing parent so a new alias cannot inherit an empty snapshot.
+fn directory_entry_location(path: &Path) -> PathBuf {
+    // Resolve the nearest existing parent whilst retaining the directory entry
+    // and any unresolved suffix. Those identify the path the logger named.
     path.ancestors()
         .skip(1)
         .find_map(|ancestor| {
