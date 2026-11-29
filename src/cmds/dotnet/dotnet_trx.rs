@@ -504,7 +504,18 @@ mod tests {
     }
 
     #[test]
-    fn trx_snapshot_unavailable_directory_does_not_admit_a_recent_untimed_report() {
+    fn trx_snapshot_rejects_a_report_removed_after_reading() {
+        let directory = crate::core::test_isolation::tempdir();
+        let report = directory.path().join("example.trx");
+        fs::write(&report, UNTIMED_TRX).unwrap();
+        let run = TrxRun::start([directory.path()]);
+        let content = fs::read_to_string(&report).unwrap();
+        fs::remove_file(&report).unwrap();
+        assert_eq!(run.changed(&report, &content), Some(false));
+    }
+
+    #[test]
+    fn trx_snapshot_unavailable_directory_rejects_only_its_own_untimed_reports() {
         let scratch = crate::core::test_isolation::tempdir();
         let directory = scratch.path().join("TestResults");
         fs::write(&directory, "not a directory").unwrap();
@@ -515,6 +526,11 @@ mod tests {
         fs::write(&report, UNTIMED_TRX).unwrap();
         set_mtime(&report, run.started_at + Duration::from_secs(2));
         assert!(run.parse_file(&report).is_none());
+
+        let external = scratch.path().join("external.trx");
+        fs::write(&external, UNTIMED_TRX).unwrap();
+        set_mtime(&external, run.started_at + Duration::from_secs(2));
+        assert_eq!(run.parse_file(&external).unwrap().passed, 1);
     }
 
     #[test]
@@ -538,6 +554,7 @@ mod tests {
         let other = external.path().join("report.trx");
         let padding = " ".repeat(10_000);
         fs::write(&report, format!("{padding}{UNTIMED_TRX}")).unwrap();
+        fs::write(directory.path().join("unrelated.xml"), UNTIMED_TRX).unwrap();
         let revised = r#"<TestRun><Counters total="2" passed="2"/></TestRun>"#;
         fs::write(&other, revised).unwrap();
         std::os::unix::fs::symlink(&other, directory.path().join("other.trx")).unwrap();
