@@ -3,7 +3,9 @@
 use crate::core::tracking::{Tracker, program_in_words};
 use crate::core::utils::{days_ago_cutoff, format_tokens};
 use crate::discover::is_already_rtk;
-use crate::discover::lexer::{shell_split, split_for_permissions};
+use crate::discover::lexer::{
+    ShellDialect, blank_comments, shell_split, split_for_permissions, unattestable_either_reading,
+};
 use crate::discover::provider::{
     ClaudeProvider, ExtractedCommand, SessionProvider, TokenUsage, ToolOutputBytes, ToolTally,
     UNNAMED_TOOL,
@@ -152,16 +154,25 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 
 /// The program a Bash call's output is credited to: the first part of its
 /// chain, across lines and subshells, that runs something other than `cd`, so
-/// `cd app && cargo test` is cargo. A part the hook rewrites is named as RTK
-/// records it, so `cat f` is `read` (`rtk read`), the name its savings carry;
-/// `excluded` and `prefixes` are the hook's, compiled and normalised.
+/// `cd app && cargo test` is cargo. The hook rewrites the whole command or
+/// none of it, so a part is named as RTK records it (`cat f` is `read`, for
+/// `rtk read`) only when the whole command's rewrite holds the part's; any
+/// other part is named as typed. `excluded` and `prefixes` are the hook's,
+/// compiled and normalised.
 fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
-    split_for_permissions(command)
+    // The hook defers an unattestable command (a substitution among them) unrewritten.
+    let hooked = (!unattestable_either_reading(command, ShellDialect::Posix))
+        .then(|| rewrite_command_precompiled(command, excluded, prefixes))
+        .flatten();
+    let code = blank_substitutions(&blank_comments(command).code);
+    split_for_permissions(&code)
         .into_iter()
-        // A comment line is a part of its own, kept as text.
-        .filter(|part| !part.trim_start().starts_with('#'))
-        .map(
-            |part| match rewrite_command_precompiled(part, excluded, prefixes) {
+        .map(|part| {
+            let rewritten = hooked.as_deref().and_then(|whole| {
+                rewrite_command_precompiled(part, excluded, prefixes)
+                    .filter(|rewritten| whole.contains(rewritten.as_str()))
+            });
+            match rewritten {
                 Some(rewritten) => {
                     let mut words = shell_split(&rewritten);
                     // From `rtk` on, past any prefix the rewrite keeps in front.
@@ -169,10 +180,71 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
                     program_in_words(words.split_off(rtk))
                 }
                 None => program_in_words(shell_split(part)),
-            },
-        )
+            }
+        })
         .find(|program| !program.is_empty() && program != "cd")
         .unwrap_or_else(|| "(none)".to_string())
+}
+
+/// `command` with each command, arithmetic and process substitution replaced
+/// by the word `…`, so its `(` starts no part and its command is never the
+/// call's program: `X=$(pwd) make` is make. Quoting follows the shell: single
+/// quotes are literal, and `<(`/`>(` count only unquoted.
+fn blank_substitutions(command: &str) -> String {
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let (mut single, mut double) = (false, false);
+    let (mut i, mut copied) = (0, 0);
+    while let Some(&b) = bytes.get(i) {
+        let opens_paren =
+            bytes.get(i + 1) == Some(&b'(') && (b == b'$' || (!double && matches!(b, b'<' | b'>')));
+        if !single && (b == b'`' || opens_paren) {
+            out.push_str(&command[copied..i]);
+            out.push('…');
+            i = substitution_end(bytes, i);
+            copied = i;
+            continue;
+        }
+        match b {
+            b'\\' if !single => i += 1,
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&command[copied..]);
+    out
+}
+
+/// The byte after the substitution opening at `start`: past its closing
+/// backtick, or past the `)` that balances its `(`, quoted text skipped; the
+/// end of `bytes` when it never closes.
+fn substitution_end(bytes: &[u8], start: usize) -> usize {
+    let backtick = bytes[start] == b'`';
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        match (quote, b) {
+            (Some(b'\''), b'\'') | (Some(b'"'), b'"') => quote = None,
+            (Some(b'\''), _) => {}
+            (_, b'\\') => i += 1,
+            (Some(_), _) => {}
+            (None, b'`') if backtick => return i + 1,
+            (None, b'\'' | b'"') if !backtick => quote = Some(b),
+            (None, b'(') if !backtick => depth += 1,
+            (None, b')') if !backtick => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 /// Tool output in a set of session logs, by tool and, for Bash, by program.
@@ -953,6 +1025,18 @@ mod tests {
         );
         assert_eq!(program("N=$((1+2)) make"), "make");
         assert_eq!(program("diff <(sort a) <(sort b)"), "diff");
+    }
+
+    #[test]
+    fn test_blank_substitutions_follows_quoting_and_escapes() {
+        for (command, blanked) in [
+            ("echo '$(a)' \"$(b)\" \\$(c)", "echo '$(a)' \"…\" \\$(c)"),
+            ("x $(echo ')' \")\" \\)) y", "x … y"),
+            ("x \"<(a)\" >(b) `c \\` d` y", "x \"<(a)\" … … y"),
+            ("x $(never closed", "x …"),
+        ] {
+            assert_eq!(blank_substitutions(command), blanked, "{command}");
+        }
     }
 
     #[test]
