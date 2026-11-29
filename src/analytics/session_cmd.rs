@@ -1025,6 +1025,10 @@ mod tests {
         );
         assert_eq!(program("N=$((1+2)) make"), "make");
         assert_eq!(program("diff <(sort a) <(sort b)"), "diff");
+        // A substitution as the program word runs a program the text cannot name.
+        assert_eq!(program("$(which cargo) test"), "(substitution)");
+        assert_eq!(program("`which cargo` test"), "(substitution)");
+        assert_eq!(program("$(pwd)/run.sh x"), "run.sh");
     }
 
     #[test]
