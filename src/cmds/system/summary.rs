@@ -360,6 +360,42 @@ mod tests {
             "{result:?}"
         );
     }
+
+    #[test]
+    fn summarize_tests_keeps_a_failure_count_that_a_later_zero_follows() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored\n\
+             test result: ok. 5 passed; 0 failed; 0 ignored",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   [FAIL] 1 failed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_lists_a_line_with_ten_failures() {
+        let mut result = Vec::new();
+        summarize_tests("Tests: 10 failed, 2 passed", &mut result);
+        assert!(
+            result.contains(&"   • Tests: 10 failed, 2 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_says_how_many_failures_it_leaves_out() {
+        let mut result = Vec::new();
+        let output: Vec<String> = (1..=7).map(|i| format!("FAIL case {i}")).collect();
+        summarize_tests(&output.join("\n"), &mut result);
+        assert_eq!(
+            result.last().map(String::as_str),
+            Some("   ... +2 more"),
+            "{result:?}"
+        );
+    }
 }
 
 #[cfg(test)]

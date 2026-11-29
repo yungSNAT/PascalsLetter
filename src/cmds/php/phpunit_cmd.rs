@@ -398,6 +398,28 @@ Tests: 1, Assertions: 0, Errors: 1."#;
             filtered_len
         );
     }
+
+    #[test]
+    fn test_phpunit_footer_without_a_block_keeps_the_failure_count() {
+        let result =
+            filter_phpunit_output("FAILURES!\nTests: 3, Assertions: 5, Failures: 1, Errors: 1.\n");
+        assert_eq!(
+            result,
+            "PHPUnit: 3 tests, 5 assertions, 1 failures, 1 errors"
+        );
+    }
+
+    #[test]
+    fn test_phpunit_block_without_a_footer_counts_the_listed_failures() {
+        let result = filter_phpunit_output(
+            "There was 1 failure:\n\n1) CartTest::testTotal\nTotals did not match.\n",
+        );
+        assert!(
+            result.starts_with("PHPUnit: 1 failures listed, no summary line\n"),
+            "got: {}",
+            result
+        );
+    }
 }
 
 #[cfg(test)]
