@@ -6,9 +6,8 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -115,7 +114,7 @@ pub(super) struct TrxRun {
 
 struct TrxDirectory {
     path: PathBuf,
-    reports: Option<HashMap<OsString, Option<[u8; 32]>>>,
+    reports: Option<HashMap<PathBuf, Option<[u8; 32]>>>,
 }
 
 struct TrxReport {
@@ -128,9 +127,10 @@ impl TrxRun {
     pub(super) fn start<'a>(directories: impl IntoIterator<Item = &'a Path>) -> Self {
         let previous = directories
             .into_iter()
-            .map(|dir| TrxDirectory {
-                path: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
-                reports: snapshot(dir),
+            .map(|dir| {
+                let path = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                let reports = snapshot(&path);
+                TrxDirectory { path, reports }
             })
             .collect();
         Self {
@@ -159,7 +159,7 @@ impl TrxRun {
         let Some(reports) = &previous.reports else {
             return Some(false);
         };
-        match reports.get(path.file_name()?) {
+        match reports.get(&path) {
             None => Some(true),
             Some(Some(old)) => {
                 let current: [u8; 32] = Sha256::digest(content).into();
@@ -196,7 +196,7 @@ fn trx_paths(dir: &Path) -> Option<impl Iterator<Item = PathBuf>> {
     )
 }
 
-fn snapshot(dir: &Path) -> Option<HashMap<OsString, Option<[u8; 32]>>> {
+fn snapshot(dir: &Path) -> Option<HashMap<PathBuf, Option<[u8; 32]>>> {
     let mut reports = HashMap::new();
     match fs::read_dir(dir) {
         Ok(entries) => {
@@ -204,16 +204,13 @@ fn snapshot(dir: &Path) -> Option<HashMap<OsString, Option<[u8; 32]>>> {
                 let entry = entry.ok()?;
                 let path = entry.path();
                 if is_trx(&path) {
-                    let revision = fs::metadata(&path)
-                        .ok()
-                        .filter(|metadata| metadata.is_file())
-                        .and_then(|_| fs::read(&path).ok())
-                        .map(|bytes| Sha256::digest(bytes).into());
-                    let name = fs::canonicalize(&path)
-                        .ok()
-                        .and_then(|path| path.file_name().map(OsString::from))
-                        .unwrap_or_else(|| entry.file_name());
-                    reports.insert(name, revision);
+                    if let Ok(canonical) = fs::canonicalize(&path) {
+                        reports
+                            .entry(canonical)
+                            .or_insert_with_key(|path| fingerprint(path));
+                    } else {
+                        reports.entry(path).or_insert(None);
+                    }
                 }
             }
         }
@@ -221,6 +218,27 @@ fn snapshot(dir: &Path) -> Option<HashMap<OsString, Option<[u8; 32]>>> {
         Err(_) => return None,
     }
     Some(reports)
+}
+
+fn fingerprint(path: &Path) -> Option<[u8; 32]> {
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    const CHUNK_SIZE: usize = 8192;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = Vec::with_capacity(CHUNK_SIZE);
+    while file
+        .by_ref()
+        .take(CHUNK_SIZE as u64)
+        .read_to_end(&mut buffer)
+        .ok()?
+        > 0
+    {
+        hash.update(&buffer);
+        buffer.clear();
+    }
+    Some(hash.finalize().into())
 }
 
 fn read_trx_report(path: &Path, run: Option<&TrxRun>) -> Option<TrxReport> {
@@ -489,6 +507,31 @@ mod tests {
         fs::write(&report, UNTIMED_TRX).unwrap();
         set_mtime(&report, run.started_at + Duration::from_secs(2));
         assert!(run.parse_file(&report).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_keeps_distinct_reports_with_the_same_basename() {
+        let directory = crate::core::test_isolation::tempdir();
+        let external = crate::core::test_isolation::tempdir();
+        let report = directory.path().join("report.trx");
+        let other = external.path().join("report.trx");
+        let padding = " ".repeat(10_000);
+        fs::write(&report, format!("{padding}{UNTIMED_TRX}")).unwrap();
+        let revised = r#"<TestRun><Counters total="2" passed="2"/></TestRun>"#;
+        fs::write(&other, revised).unwrap();
+        std::os::unix::fs::symlink(&other, directory.path().join("other.trx")).unwrap();
+        let dangling = directory.path().join("dangling.trx");
+        std::os::unix::fs::symlink(external.path().join("missing.trx"), &dangling).unwrap();
+
+        let run = TrxRun::start([directory.path()]);
+        assert_eq!(run.previous[0].reports.as_ref().unwrap().len(), 3);
+        assert!(run.parse_file(&dangling).is_none());
+        assert!(run.parse_file(&report).is_none());
+
+        // The revised counters start beyond the first fingerprint buffer.
+        fs::write(&report, format!("{padding}{revised}")).unwrap();
+        assert_eq!(run.parse_file(&report).unwrap().passed, 2);
     }
 
     #[test]
