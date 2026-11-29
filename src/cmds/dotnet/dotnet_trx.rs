@@ -259,7 +259,11 @@ impl TrxRun {
                 }) {
                     return Some(false);
                 }
-                let Ok(resolved) = fs::canonicalize(&configured.path) else {
+                // Use the snapshot's projection when the configured spelling still has a gap.
+                let Some(resolved) = fs::canonicalize(&configured.path)
+                    .ok()
+                    .or_else(|| project_directory(&configured.path, &mut Vec::new()))
+                else {
                     continue;
                 };
                 let direct_path = reported_dir
@@ -1202,13 +1206,17 @@ mod tests {
         let stable = root.path().join("stable");
         let original = root.path().join("original");
         let alias = root.path().join("TestResults");
+        let stable_link = root.path().join("stable-link");
         fs::create_dir_all(stable.join("nested")).unwrap();
         fs::create_dir(&original).unwrap();
         std::os::unix::fs::symlink(&original, &alias).unwrap();
+        std::os::unix::fs::symlink(&stable, &stable_link).unwrap();
         let configured = root.path().join("missing/../stable");
+        let linked = root.path().join("missing/../stable-link");
         let rewritten = stable.join("nested/rewritten.trx");
         fs::write(&rewritten, UNTIMED_TRX).unwrap();
-        let run = TrxRun::start([configured.as_path(), alias.as_path()]);
+        let direct = TrxRun::start([configured.as_path(), alias.as_path()]);
+        let projected = TrxRun::start([linked.as_path(), alias.as_path()]);
 
         fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&stable, &alias).unwrap();
@@ -1220,13 +1228,52 @@ mod tests {
         )
         .unwrap();
         for path in [&current, &rewritten] {
-            set_mtime(path, run.started_at - Duration::from_secs(2));
+            set_mtime(path, direct.started_at - Duration::from_secs(2));
         }
 
-        let passed = |path: &Path| run.parse_file(path).map(|report| report.passed);
-        assert_eq!([passed(&current), passed(&rewritten)], [Some(1), Some(2)]);
-        assert_eq!(passed(&alias.join("nested/current.trx")), None);
-        assert_eq!(passed(&alias.join("nested/rewritten.trx")), None);
+        let passed = |run: &TrxRun, path: &Path| run.parse_file(path).map(|report| report.passed);
+        for run in [&direct, &projected] {
+            assert_eq!(
+                [passed(run, &current), passed(run, &rewritten)],
+                [Some(1), Some(2)]
+            );
+            assert_eq!(passed(run, &alias.join("nested/current.trx")), None);
+            assert_eq!(passed(run, &alias.join("nested/rewritten.trx")), None);
+        }
+        assert_eq!(
+            [
+                passed(&projected, &stable_link.join("nested/current.trx")),
+                passed(&projected, &stable_link.join("nested/rewritten.trx")),
+            ],
+            [Some(1), Some(2)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trx_snapshot_rejects_an_unverified_retargeted_projected_destination() {
+        let root = crate::core::test_isolation::tempdir();
+        let original = root.path().join("original");
+        let replacement = root.path().join("replacement");
+        let link = root.path().join("link");
+        fs::create_dir_all(original.join("results")).unwrap();
+        fs::create_dir_all(replacement.join("results")).unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let stale = replacement.join("results/stale.trx");
+        fs::write(
+            &stale,
+            r#"<TestRun><Counters total="9" passed="9"/></TestRun>"#,
+        )
+        .unwrap();
+        let configured = link.join("missing/../results");
+        let run = TrxRun::start([configured.as_path()]);
+
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&replacement, &link).unwrap();
+        set_mtime(&stale, run.started_at + Duration::from_secs(2));
+
+        assert_eq!(run.parse_file(&stale).map(|report| report.passed), None);
+        assert!(run.parse_file(&link.join("results/stale.trx")).is_none());
     }
 
     #[cfg(unix)]
