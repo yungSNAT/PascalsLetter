@@ -53,16 +53,10 @@ fn filter_markdown_body(body: &str) -> String {
 
     loop {
         let fence_pos = remaining
-            .find("```")
-            .or_else(|| remaining.find("~~~"))
-            .map(|pos| {
-                let fence = if remaining[pos..].starts_with("```") {
-                    "```"
-                } else {
-                    "~~~"
-                };
-                (pos, fence)
-            });
+            .as_bytes()
+            .windows(3)
+            .position(|window| matches!(window, b"```" | b"~~~"))
+            .map(|pos| (pos, &remaining[pos..pos + 3]));
 
         match fence_pos {
             Some((start, fence)) => {
@@ -278,6 +272,18 @@ fn escapes_a_bare_positional(args: &[String], escaped: &[arg_tokenizer::Token<'_
 /// user's own projection, and reformatting it as an MR would print a summary of fields the
 /// projection does not have.
 fn has_output_flag(args: &[String]) -> bool {
+    if let [action, rest @ ..] = args
+        && action == "view"
+    {
+        let tokens = arg_tokenizer::tokenize_grammar(rest, &view_takes_value, Dialect::Posix);
+        return arg_tokenizer::before_dashdash(&tokens)
+            .iter()
+            .any(|token| match token.kind {
+                TokenKind::Long => matches!(token.text, "output" | "json" | "jq"),
+                TokenKind::Short => token.text == "F",
+                _ => false,
+            });
+    }
     args.iter()
         .any(|a| a == "--output" || a == "-F" || a == "--json" || a == "--jq")
 }

@@ -108,6 +108,62 @@ fn issue_view_per_page_value_is_not_the_issue_id() {
 }
 
 #[test]
+fn issue_view_keeps_mixed_fenced_code_blocks() {
+    let tilde = "~~~text\n<!-- keep tilde literal -->\n---\n~~~";
+    let backtick = "```text\n<!-- keep backtick literal -->\n```";
+    let outside = "<!-- discard outside -->";
+    for (first, last) in [(tilde, backtick), (backtick, tilde)] {
+        let payload = serde_json::json!({
+            "iid": 42,
+            "title": "Mixed code fences",
+            "state": "opened",
+            "description": format!("{first}\n{outside}\n{last}"),
+            "ignored": "unused data ".repeat(40),
+        })
+        .to_string();
+        let out = glab_stdout(&["glab", "issue", "view", "42"], &payload);
+        assert!(out.starts_with("[open] Issue #42:"), "{out}");
+        assert!(out.contains(&tilde.replace('\n', "\n    ")), "{out}");
+        assert!(out.contains(&backtick.replace('\n', "\n    ")), "{out}");
+        assert!(!out.contains(outside), "{out}");
+    }
+}
+
+#[test]
+fn mr_view_respects_attached_output_options() {
+    let payload = serde_json::json!({
+        "iid": 42,
+        "title": "Fox River merge request",
+        "state": "opened",
+        "description": "description",
+        "ignored": "unused data ".repeat(40),
+    })
+    .to_string();
+    for flags in [
+        &["--output", "json"][..],
+        &["--output=json"],
+        &["-F=json"],
+        &["-Fjson"],
+        &["-cFjson"],
+        &["--jq=.iid"],
+    ] {
+        let mut args = vec!["glab", "mr", "view", "42"];
+        args.extend_from_slice(flags);
+        let (argv, out) = run_with_stub(&args, &payload);
+        assert_eq!(argv, args[1..], "{flags:?}");
+        assert_eq!(out, format!("{payload}\n"), "{flags:?}");
+    }
+    assert_eq!(
+        glab_argv(&["glab", "mr", "view", "42", "-Rteam/Front"]),
+        vec!["mr", "view", "42", "-F", "json", "-Rteam/Front"]
+    );
+    assert_eq!(
+        glab_argv(&["glab", "mr", "view", "42", "--", "--output=json"]),
+        vec!["mr", "view", "42", "-F", "json", "--", "--output=json"]
+    );
+}
+
+#[test]
 fn mr_view_keeps_an_explicit_id_ahead_of_a_valued_flag() {
     let argv = glab_argv(&["glab", "mr", "view", "--page", "2", "42"]);
     assert_eq!(argv, vec!["mr", "view", "42", "-F", "json", "--page", "2"]);
