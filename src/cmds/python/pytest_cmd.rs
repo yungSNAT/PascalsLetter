@@ -1832,6 +1832,73 @@ FAILED t.py::test_real - assert 0
         assert!(result.contains("[FAIL] test_real"), "got: {result}");
         assert!(!result.contains("[FAIL] test_known"), "got: {result}");
     }
+
+    // A parameter id keeps its own `::` in the block header, and may hold ` - `.
+    #[test]
+    fn test_filter_pytest_summary_ids_with_separators_listed_once() {
+        let output = r#"FF                                                                       [100%]
+=================================== FAILURES ===================================
+____________________________ TestK.test_ns[a::b] _______________________________
+t.py:3: in test_ns
+    assert 0
+E   assert 0
+_____________________________ test_sub[a - b] __________________________________
+t.py:7: in test_sub
+    assert 0
+E   assert 0
+=========================== short test summary info ============================
+FAILED t.py::TestK::test_ns[a::b] - assert 0
+FAILED t.py::test_sub[a - b] - assert 0
+2 failed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 2, "got: {result}");
+        assert!(
+            result.contains("[FAIL] TestK.test_ns[a::b]"),
+            "got: {result}"
+        );
+        assert!(result.contains("[FAIL] test_sub[a - b]"), "got: {result}");
+    }
+
+    #[test]
+    fn test_filter_pytest_teardown_error_listed_once() {
+        let output = r#".E                                                                       [100%]
+==================================== ERRORS ====================================
+_____________________ ERROR at teardown of test_ns[a::b] _______________________
+t.py:4: in res
+    raise RuntimeError("cleanup")
+E   RuntimeError: cleanup
+=========================== short test summary info ============================
+ERROR t.py::test_ns[a::b] - RuntimeError: cleanup
+1 passed, 1 error in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(
+            result.contains("[ERROR] at teardown of test_ns[a::b]"),
+            "got: {result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_pytest_collection_error_listed_once() {
+        let output = r#"
+==================================== ERRORS ====================================
+_________________________ ERROR collecting test_x - y.py _______________________
+ImportError while importing test module '/p/test_x - y.py'.
+E   ModuleNotFoundError: No module named 'nope'
+=========================== short test summary info ============================
+ERROR test_x - y.py - ModuleNotFoundError: No module named 'nope'
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(
+            result.contains("[ERROR] collecting test_x - y.py"),
+            "got: {result}"
+        );
+    }
 }
 
 #[cfg(test)]
