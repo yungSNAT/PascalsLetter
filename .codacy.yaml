@@ -10,7 +10,6 @@ engines:
     exclude_paths:
       - "Cargo.lock"
       - "**/Cargo.lock"
-      - "package-lock.json"
       - "**/package-lock.json"
   # Opengrep's security rules (current_exe, temp_dir, argument reads) flag test
   # harnesses, the output-token benchmark and the generated *_coverage_gen.rs
