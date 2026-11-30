@@ -659,7 +659,9 @@ fn filter_cargo_install(output: &str) -> String {
         // Keep: Installing line (extract crate name + version)
         if trimmed.starts_with("Installing") {
             let rest = trimmed.strip_prefix("Installing").unwrap_or("").trim();
-            if !rest.is_empty() && !rest.starts_with('/') {
+            // The destination line names a path (`/…` or `C:\…`), not the crate.
+            let first = rest.split(' ').next().unwrap_or_default();
+            if !first.is_empty() && !first.contains(['/', '\\']) {
                 if let Some((name, version)) = rest.split_once(' ') {
                     installed_crate = name.to_string();
                     installed_version = version.to_string();
