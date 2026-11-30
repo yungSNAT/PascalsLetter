@@ -2975,6 +2975,23 @@ warning: be sure to add `/tmp/t/root/bin` to your PATH to be able to run the ins
         assert!(result.contains("to your PATH"), "got: {}", result);
     }
 
+    /// On Windows the destination line is a drive path, which must not replace
+    /// the crate name taken from the first `Installing` line.
+    #[test]
+    fn test_filter_cargo_install_windows_destination_keeps_the_crate() {
+        let output = r#"  Installing hello v0.1.0 (C:\t\hello)
+   Compiling cfg-if v1.0.5
+   Compiling hello v0.1.0 (C:\t\hello)
+    Finished `release` profile [optimized] target(s) in 3.13s
+  Installing C:\Users\me\.cargo\bin\hello.exe
+   Installed package `hello v0.1.0 (C:\t\hello)` (executable `hello.exe`)
+"#;
+        let result = filter_cargo_install(output);
+        assert!(result.contains("1 deps compiled"), "got: {}", result);
+        assert!(result.contains("hello v0.1.0"), "got: {}", result);
+        assert!(!result.contains(r"C:\Users"), "got: {}", result);
+    }
+
     #[test]
     fn test_filter_cargo_install_from_path() {
         let output = r#"  Installing /Users/user/projects/rtk
