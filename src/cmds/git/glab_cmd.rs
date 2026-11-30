@@ -11,6 +11,7 @@
 //! - Pipeline: `head_pipeline.status` (not `statusCheckRollup`)
 
 use super::git_cmd;
+use super::markdown::{MULTI_BLANK_RE, filter_markdown_body};
 use crate::core::arg_tokenizer::{self, Dialect, TokenKind, ValueSpec};
 use crate::core::args_utils;
 use crate::core::runner::{self, RunOptions};
@@ -23,14 +24,6 @@ use serde_json::Value;
 use std::process::Command;
 use std::sync::LazyLock;
 
-static HTML_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
-static BADGE_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\s*$").unwrap());
-static IMAGE_ONLY_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*!\[[^\]]*\]\([^)]*\)\s*$").unwrap());
-static HORIZONTAL_RULE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$").unwrap());
-static MULTI_BLANK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 static MR_URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/-/merge_requests/(\d+)").unwrap());
 /// Match GitLab CI section markers: section_start/end:timestamp:name[0K
@@ -39,75 +32,6 @@ static SECTION_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// Match bare bracket ANSI-like codes without ESC prefix: [0K, [0;m, [36;1m, etc.
 static BARE_ANSI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[\d;]+[A-Za-z]").unwrap());
-
-/// Filter markdown body to remove noise while preserving meaningful content.
-/// Removes HTML comments, badge lines, image-only lines, horizontal rules,
-/// and collapses excessive blank lines. Preserves code blocks untouched.
-fn filter_markdown_body(body: &str) -> String {
-    if body.is_empty() {
-        return String::new();
-    }
-
-    let mut result = String::new();
-    let mut remaining = body;
-
-    loop {
-        let fence_pos = remaining
-            .as_bytes()
-            .windows(3)
-            .position(|window| matches!(window, b"```" | b"~~~"))
-            .map(|pos| (pos, &remaining[pos..pos + 3]));
-
-        match fence_pos {
-            Some((start, fence)) => {
-                let before = &remaining[..start];
-                result.push_str(&filter_markdown_segment(before));
-
-                let after_open = start + fence.len();
-                let code_start = remaining[after_open..]
-                    .find('\n')
-                    .map(|p| after_open + p + 1)
-                    .unwrap_or(remaining.len());
-
-                let close_pos = remaining[code_start..]
-                    .find(fence)
-                    .map(|p| code_start + p + fence.len());
-
-                match close_pos {
-                    Some(end) => {
-                        result.push_str(&remaining[start..end]);
-                        let after_close = remaining[end..]
-                            .find('\n')
-                            .map(|p| end + p + 1)
-                            .unwrap_or(remaining.len());
-                        result.push_str(&remaining[end..after_close]);
-                        remaining = &remaining[after_close..];
-                    }
-                    None => {
-                        result.push_str(&remaining[start..]);
-                        remaining = "";
-                    }
-                }
-            }
-            None => {
-                result.push_str(&filter_markdown_segment(remaining));
-                break;
-            }
-        }
-    }
-
-    result.trim().to_string()
-}
-
-/// Filter a markdown segment that is NOT inside a code block.
-fn filter_markdown_segment(text: &str) -> String {
-    let mut s = HTML_COMMENT_RE.replace_all(text, "").to_string();
-    s = BADGE_LINE_RE.replace_all(&s, "").to_string();
-    s = IMAGE_ONLY_LINE_RE.replace_all(&s, "").to_string();
-    s = HORIZONTAL_RULE_RE.replace_all(&s, "").to_string();
-    s = MULTI_BLANK_RE.replace_all(&s, "\n\n").to_string();
-    s
-}
 
 /// State icon for MR/issue states (glab uses lowercase).
 fn state_icon(state: &str) -> &'static str {

@@ -29,6 +29,22 @@ fn markdown_tilde_fence_and_unclosed_fence_are_preserved() {
 }
 
 #[test]
+fn markdown_filters_prose_around_real_fences() {
+    let code = "   ````text\n<!-- Wexler -->\n```\n<!-- still code -->\n```` trailing text\n     ````\n<!-- also code -->\n  `````\n";
+    let body = format!("Inline ~~~ and ``` <!-- before -->\n{code}After <!-- outside -->");
+    assert_eq!(
+        filter_markdown_body(&body),
+        format!("Inline ~~~ and ``` \n{code}After")
+    );
+
+    let body = "```info`invalid\n<!-- removed -->\n~~~ CRLF\r\n<!-- kept -->\r\n~~~\t\r\nend";
+    assert_eq!(
+        filter_markdown_body(body),
+        "```info`invalid\n\n~~~ CRLF\r\n<!-- kept -->\r\n~~~\t\r\nend"
+    );
+}
+
+#[test]
 fn icons_cover_every_status() {
     assert_eq!(state_icon("locked"), "?");
     assert_eq!(pipeline_icon("canceled"), "[cancel]");
