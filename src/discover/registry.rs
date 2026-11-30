@@ -112,19 +112,20 @@ const OPERAND: &str = r#"('[^']*'|"[^"]*"|\S+)"#;
 // to the native `head`/`tail` binary — which already handles multi-file with
 // `==> name <==` banners that a single `rtk read` window cannot reproduce.
 static HEAD_N: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^head\s+-(\d+)\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+-(\d+)[ \t]+{OPERAND}$")).unwrap());
 static HEAD_LINES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^head\s+--lines=(\d+)\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+--lines=(\d+)[ \t]+{OPERAND}$")).unwrap());
 // `-n N` and `--lines N` are the spellings `tail` already accepted below; `head`
 // silently fell through to no rewrite at all without them.
 static HEAD_N_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^head\s+-n\s+(\d+)\s+{OPERAND}$")).unwrap());
-static HEAD_LINES_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^head\s+--lines\s+(\d+)\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+-n[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap());
+static HEAD_LINES_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^head[ \t]+--lines[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap()
+});
 // Bare `head FILE` means ten lines, not the whole file. Restricted to a single
 // operand: multi-file and optioned forms stay with the native binary.
 static HEAD_BARE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^head\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+{OPERAND}$")).unwrap());
 
 /// Re-attach a trailing redirect to a rewritten head/tail command.
 ///
@@ -192,13 +193,14 @@ fn is_single_file_operand(operand: &str) -> bool {
     })
 }
 static TAIL_N: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^tail\s+-(\d+)\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+-(\d+)[ \t]+{OPERAND}$")).unwrap());
 static TAIL_N_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^tail\s+-n\s+(\d+)\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+-n[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap());
 static TAIL_LINES_EQ: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^tail\s+--lines=(\d+)\s+{OPERAND}$")).unwrap());
-static TAIL_LINES_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^tail\s+--lines\s+(\d+)\s+{OPERAND}$")).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+--lines=(\d+)[ \t]+{OPERAND}$")).unwrap());
+static TAIL_LINES_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^tail[ \t]+--lines[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap()
+});
 
 #[derive(Debug, Clone, Copy)]
 struct GolangciRunParts<'a> {
@@ -5597,6 +5599,8 @@ mod tests {
             "head -5 \"$HOME/a.txt\"",
             "head -5 \"a`x`.txt\"",
             "head -5 \"a\\\"b.txt\"",
+            "head -5 'a\"b.txt'",
+            "tail -n 2 \"a!b.txt\"",
             "head -5 'a\\b.txt'",
             "head -5 ''",
             "head -5 \"\"",
@@ -5606,6 +5610,8 @@ mod tests {
             "head -5 a\\",
             "tail -n 2 \\a.txt",
             "tail -n 2 '-n'",
+            "head -5\ra.txt",
+            "tail -n 2\ra.txt",
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(cmd, &[]),
