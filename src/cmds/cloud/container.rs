@@ -377,53 +377,65 @@ fn format_kubectl_pods(json: &Value) -> String {
         return "No pods found\n".to_string();
     };
     let (mut running, mut pending, mut failed, mut restarts_total) = (0, 0, 0, 0i64);
+    let (mut succeeded, mut unknown) = (0, 0);
     let mut issues: Vec<String> = Vec::new();
 
     for pod in pods {
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or("-");
         let name = pod["metadata"]["name"].as_str().unwrap_or("-");
         let phase = pod["status"]["phase"].as_str().unwrap_or("Unknown");
+        let containers = pod["status"]["containerStatuses"].as_array();
 
-        if let Some(containers) = pod["status"]["containerStatuses"].as_array() {
-            for c in containers {
-                restarts_total += c["restartCount"].as_i64().unwrap_or(0);
-            }
+        for c in containers.into_iter().flatten() {
+            restarts_total += c["restartCount"].as_i64().unwrap_or(0);
         }
+        // A crash-looping pod keeps the phase `Running`, so the reason is read first:
+        // `waiting` in the back-off, `terminated` between the crash and the back-off.
+        let crashing = containers
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let state = &c["state"];
+                state["waiting"]["reason"]
+                    .as_str()
+                    .or(state["terminated"]["reason"].as_str())
+            })
+            .find(|w| w.contains("CrashLoop") || w.contains("Error"));
 
-        match phase {
-            "Running" => running += 1,
-            "Pending" => {
+        match (phase, crashing) {
+            ("Pending", _) => {
                 pending += 1;
                 issues.push(format!("{}/{} Pending", ns, name));
             }
-            "Failed" | "Error" => {
+            ("Failed" | "Error", _) => {
                 failed += 1;
                 issues.push(format!("{}/{} {}", ns, name, phase));
             }
-            _ => {
-                if let Some(containers) = pod["status"]["containerStatuses"].as_array() {
-                    for c in containers {
-                        if let Some(w) = c["state"]["waiting"]["reason"].as_str()
-                            && (w.contains("CrashLoop") || w.contains("Error"))
-                        {
-                            failed += 1;
-                            issues.push(format!("{}/{} {}", ns, name, w));
-                        }
-                    }
-                }
+            (_, Some(reason)) => {
+                failed += 1;
+                issues.push(format!("{}/{} {}", ns, name, reason));
             }
+            ("Running", None) => running += 1,
+            ("Succeeded", None) => succeeded += 1,
+            _ => unknown += 1,
         }
     }
 
     let mut parts = Vec::new();
     if running > 0 {
-        parts.push(format!("{}", running));
+        parts.push(format!("{} running", running));
     }
     if pending > 0 {
         parts.push(format!("{} pending", pending));
     }
     if failed > 0 {
         parts.push(format!("{} [x]", failed));
+    }
+    if succeeded > 0 {
+        parts.push(format!("{} succeeded", succeeded));
+    }
+    if unknown > 0 {
+        parts.push(format!("{} unknown", unknown));
     }
     if restarts_total > 0 {
         parts.push(format!("{} restarts", restarts_total));
