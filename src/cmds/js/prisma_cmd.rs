@@ -309,39 +309,20 @@ fn filter_migrate_dev(output: &str) -> String {
 
 /// Filter migrate status output
 fn filter_migrate_status(output: &str) -> String {
-    let mut applied_count = 0;
-    let mut pending_count = 0;
-    let mut latest_migration = String::new();
-
-    for line in output.lines() {
-        if line.contains("applied") {
-            applied_count += 1;
-            if latest_migration.is_empty()
-                && line.contains("202")
-                && let Some(pos) = line.find("202")
-            {
-                let end = line[pos..]
-                    .find(|c: char| c.is_whitespace())
-                    .unwrap_or(line.len() - pos);
-                latest_migration = line[pos..pos + end].to_string();
-            }
+    // On exit 0 Prisma 7.10.1 prints the number of migration folders and
+    // `Database schema is up to date!`, also when the database holds migrations the
+    // folder lacks, so only Prisma's own words are repeated. Its only other exit-0
+    // return is empty; anything else, or a count line it cannot read, passes through.
+    let found = output
+        .lines()
+        .find(|line| line.contains("found in prisma/migrations"))
+        .and_then(|line| extract_number(line).or(line.contains("No migration found").then_some(0)));
+    match found {
+        Some(found) if output.contains("Database schema is up to date!") => {
+            format!("Migrations: {found} found, up to date")
         }
-        if line.contains("pending") || line.contains("unapplied") {
-            pending_count += 1;
-        }
+        _ => output.trim().to_string(),
     }
-
-    let mut result = String::new();
-    result.push_str(&format!(
-        "Migrations: {} applied, {} pending\n",
-        applied_count, pending_count
-    ));
-
-    if !latest_migration.is_empty() {
-        result.push_str(&format!("Latest: {}\n", latest_migration));
-    }
-
-    result.trim().to_string()
 }
 
 /// Filter migrate deploy output
@@ -468,18 +449,50 @@ import { PrismaClient } from '@prisma/client'
     }
 
     #[test]
-    fn test_filter_migrate_status_reads_a_timestamp_at_end_of_line() {
-        // The migration id ran to the end of the line, so there was no whitespace to find and
-        // the hardcoded fallback of 20 sliced past it -- a panic, which aborts in release and
-        // takes the user's whole command output with it.
-        let output = "Migration could not be applied at 2024-01-01T12:00:00";
-        let result = filter_migrate_status(output);
-        assert!(result.contains("2024-01-01T12:00:00"), "{result}");
+    fn test_filter_migrate_status_passes_a_line_ending_in_an_id_through() {
+        // Without `Database schema is up to date!` the output passes through whole,
+        // including an id at the end of a line or one ending in a multibyte character.
+        for output in [
+            "Migration could not be applied at 2024-01-01T12:00:00",
+            "1 migration applied 20240101_café",
+        ] {
+            assert_eq!(filter_migrate_status(output), output);
+        }
+    }
 
-        // A multibyte character after the id must not split mid-char either.
-        let output = "1 migration applied 20240101_café";
-        let result = filter_migrate_status(output);
-        assert!(result.contains("20240101_café"), "{result}");
+    #[test]
+    fn test_filter_migrate_status_passes_a_count_it_cannot_read_through() {
+        // The count is repeated only from Prisma's `found in prisma/migrations` line.
+        let output = "3 migrations found in db/migrations\n\nDatabase schema is up to date!";
+        assert_eq!(filter_migrate_status(output), output);
+    }
+
+    #[test]
+    fn test_filter_migrate_status_repeats_prisma_up_to_date() {
+        // On exit 0 Prisma prints how many migration folders it found and
+        // `Database schema is up to date!` (Prisma 7.10.1, MigrateStatus.ts). It prints
+        // the same when the database holds migrations the folder lacks, so the count is
+        // of folders found, not of migrations applied.
+        let output =
+            "\n3 migrations found in prisma/migrations\n\nDatabase schema is up to date!\n";
+        assert_eq!(
+            filter_migrate_status(output),
+            "Migrations: 3 found, up to date"
+        );
+        let output =
+            "\nNo migration found in prisma/migrations\n\nDatabase schema is up to date!\n";
+        assert_eq!(
+            filter_migrate_status(output),
+            "Migrations: 0 found, up to date"
+        );
+    }
+
+    #[test]
+    fn test_filter_migrate_status_passes_other_output_through() {
+        // Any other status output is not one rtk can summarise, and counting lines that
+        // contain `applied` read `have not yet been applied` as an applied migration.
+        let output = "Following migration have not yet been applied:\n20240101_init\n";
+        assert_eq!(filter_migrate_status(output), output.trim());
     }
 
     #[test]
