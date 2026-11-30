@@ -635,10 +635,12 @@ fn filter_cargo_install(output: &str) -> String {
         let trimmed = line.trim_start();
 
         // Strip noise: dep compilation, downloading, locking, etc.
-        // cargo names the crate it installs (`Installing <crate> <version>`) before compiling
-        // it, so that crate's own `Compiling` line is not a dependency.
+        // Cargo names the package it installs before compiling it. Match the
+        // version and any source too, since a dependency can share the name.
         if let Some(rest) = trimmed.strip_prefix("Compiling") {
-            if rest.split_whitespace().next() != Some(installed_crate.as_str()) {
+            if rest.trim().split_once(' ')
+                != Some((installed_crate.as_str(), installed_version.as_str()))
+            {
                 compiled += 1;
             }
             continue;
@@ -2808,6 +2810,8 @@ error: aborting due to 2 previous errors
    Compiling cfg-if v1.0.0
    Compiling anyhow v1.0.80
    Compiling clap v4.5.0
+   Compiling rtk v0.9.4
+   Compiling rtk v0.11.0 (/workspace/vendor/rtk)
    Compiling rtk v0.11.0
     Finished `release` profile [optimized] target(s) in 45.23s
   Replacing /Users/user/.cargo/bin/rtk
@@ -2816,7 +2820,7 @@ error: aborting due to 2 previous errors
         let result = filter_cargo_install(output);
         assert!(result.contains("cargo install"), "got: {}", result);
         assert!(result.contains("rtk v0.11.0"), "got: {}", result);
-        assert!(result.contains("4 deps compiled"), "got: {}", result);
+        assert!(result.contains("6 deps compiled"), "got: {}", result);
         assert!(result.contains("Replaced"), "got: {}", result);
         assert!(!result.contains("Compiling"), "got: {}", result);
         assert!(!result.contains("Downloading"), "got: {}", result);
