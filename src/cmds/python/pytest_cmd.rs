@@ -440,8 +440,10 @@ fn block_titles(failures: &[String]) -> HashSet<String> {
 fn has_block_for(titles: &HashSet<String>, summary: &str) -> bool {
     let (outcome, rest) = summary.split_once(' ').unwrap_or((summary, ""));
     // The id may itself hold ` - `, so try each cut where pytest's ` - message` could start.
+    // Each try copies the id: 8 cuts keep a long line linear, and an id holding 8 or more
+    // ` - ` is printed beside its block, not dropped.
     let mut nodes =
-        std::iter::once(rest).chain(rest.match_indices(" - ").map(|(at, _)| &rest[..at]));
+        std::iter::once(rest).chain(rest.match_indices(" - ").take(8).map(|(at, _)| &rest[..at]));
     nodes.any(|node| {
         // A block header names the test as `Cls.test[id]`, without its file; the id keeps its `::`.
         let test = node.split_once("::").map_or(node, |(_, test)| test);
