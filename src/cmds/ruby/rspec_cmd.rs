@@ -1038,6 +1038,33 @@ rspec ./spec/models/user_spec.rb:5 # User is valid
             "RSpec: 4 passed, 0 failed, 1 errors outside of examples (0.50s)"
         );
     }
+
+    #[test]
+    fn test_errors_outside_examples_print_where_and_why() {
+        let json = r#"{"messages": ["Run options: include {:focus=>true}",
+            "\nAn error occurred while loading ./spec/order_spec.rb.\nFailure/Error: require \"missing\"\n\nLoadError:\n  cannot load such file -- missing\n# ./spec/order_spec.rb:1:in `<top (required)>'"],
+            "examples": [], "summary": {"duration": 0.01, "example_count": 0,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 1 errors outside of examples (0.01s)\n   \
+             An error occurred while loading ./spec/order_spec.rb.\n   \
+             LoadError: cannot load such file -- missing"
+        );
+    }
+
+    #[test]
+    fn test_errors_outside_examples_print_where_and_why_when_examples_ran() {
+        let json = r#"{"messages": ["\nAn error occurred in a `before(:suite)` hook.\nFailure/Error: raise \"boom\"\n\nRuntimeError:\n  boom\n# ./spec/spec_helper.rb:3"],
+            "examples": [], "summary": {"duration": 0.5, "example_count": 4,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 4 passed, 0 failed, 1 errors outside of examples (0.50s)\n   \
+             An error occurred in a `before(:suite)` hook.\n   \
+             RuntimeError: boom"
+        );
+    }
 }
 
 #[cfg(test)]
