@@ -49,6 +49,12 @@ fn markdown_preserves_nested_code_and_ignores_fences_in_comments() {
     let code = "> ```text\n> <!-- keep -->\n> ```\n\n1. Item\n\n    ~~~text\n    <!-- keep too -->\n    ~~~";
     let body = format!("<!-- hidden\n```\n-->\n{code}\n\n<!-- remove -->");
     assert_eq!(filter_markdown_body(&body), code);
+
+    let unclosed = "> ```text\n> <!-- keep -->\n\nAfter <!-- remove -->";
+    assert_eq!(
+        filter_markdown_body(unclosed),
+        "> ```text\n> <!-- keep -->\n\nAfter"
+    );
 }
 
 #[test]
