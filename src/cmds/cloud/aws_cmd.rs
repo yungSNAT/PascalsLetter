@@ -2518,6 +2518,17 @@ upload: file10.txt to s3://bucket/file10.txt
     }
 
     #[test]
+    fn test_filter_s3_transfer_counts_dryrun_lines() {
+        // `aws s3 sync --dryrun` prefixes every line; a file named failed.txt is not an error.
+        let output: String = ["failed", "a", "b", "c", "d", "e", "f", "g", "h", "i"]
+            .iter()
+            .map(|f| format!("(dryrun) upload: ./{f}.txt to s3://b/{f}.txt\n"))
+            .collect();
+        let result = filter_s3_transfer(&output);
+        assert_eq!(result.text, "S3 transfer (dry run): 10 uploaded, 0 errors");
+    }
+
+    #[test]
     fn test_filter_secrets_get() {
         let json = r#"{
             "Name": "my-secret",
