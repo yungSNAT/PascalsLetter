@@ -38,6 +38,9 @@ static RE_RSPEC_SUMMARY: LazyLock<Regex> =
 struct RspecOutput {
     examples: Vec<RspecExample>,
     summary: RspecSummary,
+    /// Notes and errors outside examples, as RSpec's text output would print them.
+    #[serde(default)]
+    messages: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -194,8 +197,10 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
 
     if s.example_count == 0 && s.errors_outside_of_examples_count > 0 {
         return format!(
-            "RSpec: {} errors outside of examples ({:.2}s)",
-            s.errors_outside_of_examples_count, s.duration
+            "RSpec: {} errors outside of examples ({:.2}s){}",
+            s.errors_outside_of_examples_count,
+            s.duration,
+            outside_error_lines(&rspec.messages)
         );
     }
 
@@ -222,7 +227,11 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
             s.errors_outside_of_examples_count
         ));
     }
-    result.push_str(&format!(" ({:.2}s)\n", s.duration));
+    result.push_str(&format!(
+        " ({:.2}s){}\n",
+        s.duration,
+        outside_error_lines(&rspec.messages)
+    ));
 
     let failures: Vec<&RspecExample> = rspec
         .examples
@@ -276,6 +285,35 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     }
 
     result.trim().to_string()
+}
+
+/// For each error outside examples in `messages`, its first line (where it happened) and,
+/// when RSpec names the exception class, `Class: <first message line>` (why). One-line
+/// messages are notes such as `Run options:`, not errors.
+fn outside_error_lines(messages: &[String]) -> String {
+    let mut out = String::new();
+    let errors = messages.iter().filter_map(|m| {
+        let mut lines = m.lines().filter(|l| !l.trim().is_empty());
+        let first = lines.next()?;
+        lines.next().map(|_| (first, m))
+    });
+    for (first, message) in errors.take(MAX_RSPEC_FAILURES) {
+        out.push_str(&format!("\n   {}", truncate(first.trim(), 120)));
+        let mut lines = message.lines();
+        let is_class = |l: &&str| {
+            l.ends_with(':')
+                && l.starts_with(|c: char| c.is_ascii_uppercase())
+                && !l.contains([' ', '/'])
+        };
+        if let Some(class) = lines.by_ref().find(is_class) {
+            let why = lines.next().unwrap_or("").trim();
+            out.push_str(&format!(
+                "\n   {}",
+                truncate(&format!("{class} {why}"), 120)
+            ));
+        }
+    }
+    out
 }
 
 /// State machine text fallback parser for when JSON is unavailable.
