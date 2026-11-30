@@ -3,6 +3,7 @@
 //! Provides token-optimized alternatives to verbose `gh` commands.
 //! Focuses on extracting essential information from JSON outputs.
 
+use super::markdown::filter_markdown_body;
 use crate::core::arg_tokenizer::{self, Dialect, TokenKind, ValueSpec};
 use crate::core::args_utils;
 use crate::core::runner::{self, RunOptions};
@@ -13,105 +14,9 @@ use crate::core::utils::{ChildArgExt, ok_confirmation, resolved_command, truncat
 use crate::core::{tee, tracking};
 use crate::git_cmd;
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
-
-static HTML_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
-static BADGE_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)\s*$").unwrap());
-static IMAGE_ONLY_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*!\[[^\]]*\]\([^)]*\)\s*$").unwrap());
-static HORIZONTAL_RULE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$").unwrap());
-static MULTI_BLANK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
-
-/// Filter markdown body to remove noise while preserving meaningful content.
-/// Removes HTML comments, badge lines, image-only lines, horizontal rules,
-/// and collapses excessive blank lines. Preserves code blocks untouched.
-fn filter_markdown_body(body: &str) -> String {
-    if body.is_empty() {
-        return String::new();
-    }
-
-    // Split into code blocks and non-code segments
-    let mut result = String::new();
-    let mut remaining = body;
-
-    loop {
-        // Find next code block opening (``` or ~~~)
-        let fence_pos = remaining
-            .find("```")
-            .or_else(|| remaining.find("~~~"))
-            .map(|pos| {
-                let fence = if remaining[pos..].starts_with("```") {
-                    "```"
-                } else {
-                    "~~~"
-                };
-                (pos, fence)
-            });
-
-        match fence_pos {
-            Some((start, fence)) => {
-                // Filter the text before the code block
-                let before = &remaining[..start];
-                result.push_str(&filter_markdown_segment(before));
-
-                // Find the closing fence
-                let after_open = start + fence.len();
-                // Skip past the opening fence line
-                let code_start = remaining[after_open..]
-                    .find('\n')
-                    .map(|p| after_open + p + 1)
-                    .unwrap_or(remaining.len());
-
-                let close_pos = remaining[code_start..]
-                    .find(fence)
-                    .map(|p| code_start + p + fence.len());
-
-                match close_pos {
-                    Some(end) => {
-                        // Preserve the entire code block as-is
-                        result.push_str(&remaining[start..end]);
-                        // Include the rest of the closing fence line
-                        let after_close = remaining[end..]
-                            .find('\n')
-                            .map(|p| end + p + 1)
-                            .unwrap_or(remaining.len());
-                        result.push_str(&remaining[end..after_close]);
-                        remaining = &remaining[after_close..];
-                    }
-                    None => {
-                        // Unclosed code block — preserve everything
-                        result.push_str(&remaining[start..]);
-                        remaining = "";
-                    }
-                }
-            }
-            None => {
-                // No more code blocks, filter the rest
-                result.push_str(&filter_markdown_segment(remaining));
-                break;
-            }
-        }
-    }
-
-    // Final cleanup: trim trailing whitespace
-    result.trim().to_string()
-}
-
-/// Filter a markdown segment that is NOT inside a code block.
-fn filter_markdown_segment(text: &str) -> String {
-    let mut s = HTML_COMMENT_RE.replace_all(text, "").to_string();
-    s = BADGE_LINE_RE.replace_all(&s, "").to_string();
-    s = IMAGE_ONLY_LINE_RE.replace_all(&s, "").to_string();
-    s = HORIZONTAL_RULE_RE.replace_all(&s, "").to_string();
-    s = MULTI_BLANK_RE.replace_all(&s, "\n\n").to_string();
-    s
-}
 
 /// Check if args contain --json flag (user wants specific JSON fields, not RTK filtering)
 fn has_json_flag(args: &[String]) -> bool {

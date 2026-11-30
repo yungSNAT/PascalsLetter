@@ -635,8 +635,14 @@ fn filter_cargo_install(output: &str) -> String {
         let trimmed = line.trim_start();
 
         // Strip noise: dep compilation, downloading, locking, etc.
-        if trimmed.starts_with("Compiling") {
-            compiled += 1;
+        // Cargo names the package it installs before compiling it. Match the
+        // version and any source too, since a dependency can share the name.
+        if let Some(rest) = trimmed.strip_prefix("Compiling") {
+            if rest.trim().split_once(' ')
+                != Some((installed_crate.as_str(), installed_version.as_str()))
+            {
+                compiled += 1;
+            }
             continue;
         }
         if trimmed.starts_with("Downloading")
@@ -2804,6 +2810,8 @@ error: aborting due to 2 previous errors
    Compiling cfg-if v1.0.0
    Compiling anyhow v1.0.80
    Compiling clap v4.5.0
+   Compiling rtk v0.9.4
+   Compiling rtk v0.11.0 (/workspace/vendor/rtk)
    Compiling rtk v0.11.0
     Finished `release` profile [optimized] target(s) in 45.23s
   Replacing /Users/user/.cargo/bin/rtk
@@ -2812,7 +2820,7 @@ error: aborting due to 2 previous errors
         let result = filter_cargo_install(output);
         assert!(result.contains("cargo install"), "got: {}", result);
         assert!(result.contains("rtk v0.11.0"), "got: {}", result);
-        assert!(result.contains("5 deps compiled"), "got: {}", result);
+        assert!(result.contains("6 deps compiled"), "got: {}", result);
         assert!(result.contains("Replaced"), "got: {}", result);
         assert!(!result.contains("Compiling"), "got: {}", result);
         assert!(!result.contains("Downloading"), "got: {}", result);
@@ -2940,6 +2948,31 @@ error: aborting due to 2 previous errors
         assert!(!result.contains("Locking"), "got: {}", result);
         assert!(!result.contains("Blocking"), "got: {}", result);
         assert!(!result.contains("Downloading"), "got: {}", result);
+    }
+
+    /// Real `cargo install --path` output (cargo 1.100.1, temporary directory
+    /// shortened): cargo names the installed crate before compiling it, so its
+    /// own `Compiling` line is not a dependency.
+    #[test]
+    fn test_filter_cargo_install_does_not_count_the_installed_crate() {
+        let output = r#"  Installing hello-install-sample v0.1.0 (/tmp/t/hello)
+    Updating crates.io index
+    Blocking waiting for file lock on package cache
+   Compiling cfg-if v1.0.5
+   Compiling hello-install-sample v0.1.0 (/tmp/t/hello)
+    Finished `release` profile [optimized] target(s) in 3.13s
+  Installing /tmp/t/root/bin/hello-install-sample
+   Installed package `hello-install-sample v0.1.0 (/tmp/t/hello)` (executable `hello-install-sample`)
+warning: be sure to add `/tmp/t/root/bin` to your PATH to be able to run the installed binaries
+"#;
+        let result = filter_cargo_install(output);
+        assert!(result.contains("1 deps compiled"), "got: {}", result);
+        assert!(
+            result.contains("hello-install-sample v0.1.0"),
+            "got: {}",
+            result
+        );
+        assert!(result.contains("to your PATH"), "got: {}", result);
     }
 
     #[test]
