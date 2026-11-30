@@ -303,32 +303,31 @@ pub(crate) fn exit_code_from_command(
     status: &std::process::ExitStatus,
     label: &str,
 ) -> i32 {
-    if let Some(sig) = command_msys_signal(cmd, status) {
-        eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
-        return 128 + sig;
-    }
-    exit_code_from_status(status, label)
+    exit_code_with_signal(status, command_msys_signal(cmd, status), label)
 }
 
 /// Extract the exit code when only an `ExitStatus` is available.
 /// Returns the actual exit code, or `128 + signal` per Unix convention when
 /// terminated by a signal. Falls back to 1 on non-Unix platforms.
 pub fn exit_code_from_status(status: &std::process::ExitStatus, label: &str) -> i32 {
-    match status.code() {
-        Some(code) => code,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = status.signal() {
-                    eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
-                    return 128 + sig;
-                }
-            }
-            eprintln!("[rtk] {}: process terminated by signal", label);
-            1
-        }
+    exit_code_with_signal(status, None, label)
+}
+
+fn exit_code_with_signal(
+    status: &std::process::ExitStatus,
+    signal: Option<i32>,
+    label: &str,
+) -> i32 {
+    #[cfg(unix)]
+    let signal = signal.or_else(|| std::os::unix::process::ExitStatusExt::signal(status));
+    if let Some(sig) = signal {
+        eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
+        return 128 + sig;
     }
+    status.code().unwrap_or_else(|| {
+        eprintln!("[rtk] {}: process terminated by signal", label);
+        1
+    })
 }
 
 /// Return the last `n` lines of output with a label, for use as a fallback
