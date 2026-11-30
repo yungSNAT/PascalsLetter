@@ -152,15 +152,13 @@ fn s3_transfer_summarizes_recognized_lines_and_preserves_unknown_output() {
         .collect();
     let input = format!("{}\n{}\n", operations.join("\n"), errors.join("\n"));
     let result = filter_s3_transfer(&input);
-    // The 11th error is dropped without a notice or the truncation flag
-    // today, so only the summary and the first 10 errors are pinned.
-    assert!(
-        result.text.starts_with(&format!(
+    // Every error line is kept, the 11th included.
+    assert_eq!(
+        result.text,
+        format!(
             "S3 transfer: 1 uploaded, 1 downloaded, 1 deleted, 1 copied, 2 moved, 11 errors\n{}",
-            errors[..10].join("\n")
-        )),
-        "{}",
-        result.text
+            errors.join("\n")
+        )
     );
 
     let progress_only = "progress: waiting for move: pending\n".repeat(10);

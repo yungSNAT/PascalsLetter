@@ -206,7 +206,7 @@ fn build_minitest_summary(summary: &str, failures: &[String]) -> String {
         let lines: Vec<&str> = failure.lines().collect();
         // First line is like "  1) Failure:" or "  1) Error:"
         if let Some(header) = lines.first() {
-            result.push_str(&format!("{}. {}\n", i + 1, header.trim()));
+            result.push_str(&format!("{}\n", header.trim()));
         }
         // Remaining lines contain test name, file:line, assertion message
         for line in lines.iter().skip(1).take(4) {
@@ -304,6 +304,8 @@ Expected: true
         assert!(result.contains("1 failures"));
         assert!(result.contains("test_that_fails"));
         assert!(result.contains("Expected: true"));
+        // Minitest numbers each block itself; a second number reads "1. 1) Failure:".
+        assert!(result.lines().any(|l| l == "1) Failure:"), "{result}");
     }
 
     #[test]
