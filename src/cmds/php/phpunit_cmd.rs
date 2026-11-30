@@ -94,6 +94,9 @@ pub(crate) fn filter_phpunit_output(output: &str) -> String {
 
     if failures.is_empty() {
         let counts = parse_counts(output);
+        if counts.failures + counts.errors > 0 {
+            return build_phpunit_summary(output, &failures);
+        }
         if counts.tests > 0 {
             return format!(
                 "PHPUnit: {} tests, {} assertions",
@@ -130,10 +133,22 @@ fn build_phpunit_summary(output: &str, failures: &[Vec<String>]) -> String {
 
     // PHPUnit separates failures (assertion mismatches) from errors (thrown
     // exceptions); report them distinctly rather than lumping under "failures".
-    let mut result = format!(
-        "PHPUnit: {} tests, {} assertions, {} failures",
-        counts.tests, counts.assertions, counts.failures
-    );
+    // Output cut off before the `Tests:` footer has no counts to report.
+    let mut result = if !failures.is_empty()
+        && counts.tests == 0
+        && counts.failures == 0
+        && counts.errors == 0
+    {
+        format!(
+            "PHPUnit: {} failures or errors listed, no summary line",
+            failures.len()
+        )
+    } else {
+        format!(
+            "PHPUnit: {} tests, {} assertions, {} failures",
+            counts.tests, counts.assertions, counts.failures
+        )
+    };
     if counts.errors > 0 {
         result.push_str(&format!(", {} errors", counts.errors));
     }
@@ -396,6 +411,47 @@ Tests: 1, Assertions: 0, Errors: 1."#;
             "expected >50% reduction, raw={}, filtered={}",
             raw_len,
             filtered_len
+        );
+    }
+
+    #[test]
+    fn test_phpunit_footer_without_a_block_keeps_the_failure_count() {
+        let result =
+            filter_phpunit_output("FAILURES!\nTests: 3, Assertions: 5, Failures: 1, Errors: 1.\n");
+        assert_eq!(
+            result,
+            "PHPUnit: 3 tests, 5 assertions, 1 failures, 1 errors"
+        );
+    }
+
+    #[test]
+    fn test_phpunit_block_without_a_footer_counts_the_listed_failures() {
+        let result = filter_phpunit_output(
+            "There was 1 failure:\n\n1) CartTest::testTotal\nTotals did not match.\n",
+        );
+        assert!(
+            result.starts_with("PHPUnit: 1 failures or errors listed, no summary line\n"),
+            "got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_phpunit_footer_with_zero_tests_keeps_the_failure_count() {
+        let result = filter_phpunit_output("FAILURES!\nTests: 0, Assertions: 0, Failures: 2.\n");
+        assert_eq!(result, "PHPUnit: 0 tests, 0 assertions, 2 failures");
+    }
+
+    #[test]
+    fn test_phpunit_footer_with_the_largest_count_keeps_it() {
+        let max = usize::MAX;
+        let result = filter_phpunit_output(&format!(
+            "There was 1 failure:\n\n1) CartTest::testTotal\nTotals did not match.\n\n\
+             FAILURES!\nTests: {max}, Assertions: 0, Failures: 1.\n"
+        ));
+        assert!(
+            result.starts_with(&format!("PHPUnit: {max} tests, 0 assertions, 1 failures\n")),
+            "got: {result}"
         );
     }
 }
