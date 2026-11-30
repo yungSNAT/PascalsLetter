@@ -3866,11 +3866,11 @@ fn run_pull(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32>
     Ok(0)
 }
 
-/// git takes any unambiguous prefix of a long option (`--form` for `--format`), so a long
-/// option names one of `names` when it is a prefix of 2 or more characters of one of them. A
-/// prefix git finds ambiguous makes git fail, and rtk reports that failure as it is.
+/// git takes any unambiguous prefix of a long option (`--form` for `--format`, `--p` for
+/// `--points-at`), so a long option names one of `names` when it is a prefix of one of them. A
+/// prefix git finds ambiguous makes git fail, and rtk passes that failure through.
 fn names_long_option(name: &str, names: &[&str]) -> bool {
-    name.len() >= 2 && names.iter().any(|n| n.starts_with(name))
+    !name.is_empty() && names.iter().any(|n| n.starts_with(name))
 }
 
 fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
@@ -3884,6 +3884,7 @@ fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
             name,
             &[
                 "contains",
+                "forked",
                 "format",
                 "merged",
                 "no-contains",
@@ -3912,9 +3913,9 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     // Detect write operations: delete, rename, copy, upstream tracking
     let has_action_flag = tokens.iter().any(|t| match t.kind {
         TokenKind::Short => matches!(t.text, "C" | "D" | "M" | "c" | "d" | "m" | "u"),
-        TokenKind::Long => matches!(
+        TokenKind::Long => names_long_option(
             t.text,
-            "edit-description" | "set-upstream-to" | "unset-upstream"
+            &["edit-description", "set-upstream-to", "unset-upstream"],
         ),
         _ => false,
     });
@@ -3922,7 +3923,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     // Detect flags that produce specific output (not a branch list)
     let has_show_flag = tokens
         .iter()
-        .any(|t| t.kind == TokenKind::Long && t.text == "show-current");
+        .any(|t| t.kind == TokenKind::Long && names_long_option(t.text, &["show-current"]));
 
     // Detect list-mode flags
     let has_list_flag = tokens.iter().any(|t| match t.kind {
@@ -3932,6 +3933,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
             &[
                 "all",
                 "contains",
+                "forked",
                 "format",
                 "list",
                 "merged",
