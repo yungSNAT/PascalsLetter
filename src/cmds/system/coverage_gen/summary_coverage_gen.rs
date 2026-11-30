@@ -58,9 +58,10 @@ fn extract_number_matches_the_requested_label_and_rejects_invalid_input() {
     assert_eq!(extract_number("3 passed; 12failed", "failed"), Some(12));
     assert_eq!(extract_number("3 passed", "failed"), None);
     assert_eq!(extract_number("3 passed", "["), None);
+    assert_eq!(extract_number("١ failed", "failed"), None);
     assert_eq!(
         extract_number(&format!("{}0 passed", usize::MAX), "passed"),
-        None
+        Some(usize::MAX)
     );
 }
 

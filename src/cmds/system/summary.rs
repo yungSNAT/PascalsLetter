@@ -336,7 +336,7 @@ fn summarize_generic(output: &str, result: &mut Vec<String>) {
 /// `<count> <word>` for each word `summarize_tests` counts, compiled once rather than per line.
 /// `\b` keeps the digits ending a name such as `test_0` from reading as a count.
 static COUNT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d+)\s*(passed|failed|skipped|ignored)").unwrap());
+    LazyLock::new(|| Regex::new(r"\b([0-9]+)\s*(passed|failed|skipped|ignored)").unwrap());
 
 /// The count before the first `after` in `text`; `after` is one of `COUNT_RE`'s words.
 /// A count too large for `usize` saturates rather than vanishing.
