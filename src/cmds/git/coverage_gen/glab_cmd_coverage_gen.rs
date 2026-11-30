@@ -52,6 +52,13 @@ fn markdown_preserves_nested_code_and_ignores_fences_in_comments() {
 }
 
 #[test]
+fn markdown_preserves_multiple_fences_with_bare_carriage_returns() {
+    let code = "~~~\r<!-- one -->\r~~~\r```\r<!-- two -->\r```";
+    let body = format!("{code}\r<!-- remove -->");
+    assert_eq!(filter_markdown_body(&body), code);
+}
+
+#[test]
 fn icons_cover_every_status() {
     assert_eq!(state_icon("locked"), "?");
     assert_eq!(pipeline_icon("canceled"), "[cancel]");

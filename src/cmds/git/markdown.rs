@@ -1,5 +1,6 @@
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 static HTML_COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
@@ -14,18 +15,28 @@ pub(super) static MULTI_BLANK_RE: LazyLock<Regex> =
 
 /// Remove template noise from Markdown prose, keeping fenced code intact.
 pub(super) fn filter_markdown_body(body: &str) -> String {
+    // Convert bare CRs for the parser without moving any source offsets.
+    let mut source = Cow::Borrowed(body);
+    for (index, _) in body.match_indices('\r') {
+        if !body[index + 1..].starts_with('\n') {
+            source.to_mut().replace_range(index..index + 1, "\n");
+        }
+    }
     let mut result = String::with_capacity(body.len());
     let mut prose_start = 0;
-    for (event, range) in Parser::new(body).into_offset_iter() {
+    for (event, range) in Parser::new(&source).into_offset_iter() {
         if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
             // Keep container markers, indentation and the original line endings.
             let start = prose_start
-                + body[prose_start..range.start]
+                + source[prose_start..range.start]
                     .rfind('\n')
                     .map_or(0, |newline| newline + 1);
             let mut end = range.end;
-            if !body[..end].ends_with('\n') {
-                end += body[end..].split_inclusive('\n').next().map_or(0, str::len);
+            if !source[..end].ends_with('\n') {
+                end += source[end..]
+                    .split_inclusive('\n')
+                    .next()
+                    .map_or(0, str::len);
             }
             filter_prose(&mut result, &body[prose_start..start]);
             result.push_str(&body[start..end]);
