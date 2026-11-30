@@ -221,17 +221,16 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     if s.pending_count > 0 {
         result.push_str(&format!(", {} pending", s.pending_count));
     }
-    if s.errors_outside_of_examples_count > 0 {
+    let outside_lines = if s.errors_outside_of_examples_count > 0 {
         result.push_str(&format!(
             ", {} errors outside of examples",
             s.errors_outside_of_examples_count
         ));
-    }
-    result.push_str(&format!(
-        " ({:.2}s){}\n",
-        s.duration,
         outside_error_lines(&rspec.messages)
-    ));
+    } else {
+        String::new()
+    };
+    result.push_str(&format!(" ({:.2}s){outside_lines}\n", s.duration));
 
     let failures: Vec<&RspecExample> = rspec
         .examples
@@ -1101,6 +1100,28 @@ rspec ./spec/models/user_spec.rb:5 # User is valid
             "RSpec: 4 passed, 0 failed, 1 errors outside of examples (0.50s)\n   \
              An error occurred in a `before(:suite)` hook.\n   \
              RuntimeError: boom"
+        );
+    }
+
+    #[test]
+    fn test_outside_error_without_an_exception_class_keeps_its_location() {
+        let json = r#"{"messages": ["An error occurred while loading ./spec/order_spec.rb.\nFailure/Error: require 'missing'"],
+            "examples": [], "summary": {"duration": 0.01, "example_count": 0,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 1 errors outside of examples (0.01s)\n   An error occurred while loading ./spec/order_spec.rb."
+        );
+    }
+
+    #[test]
+    fn test_multiline_notes_are_ignored_when_only_examples_failed() {
+        let json = r#"{"messages": ["Run options:\n  include {:focus=>true}"],
+            "examples": [], "summary": {"duration": 0.5, "example_count": 1,
+            "failure_count": 1, "pending_count": 0, "errors_outside_of_examples_count": 0}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 0 passed, 1 failed (0.50s)"
         );
     }
 }
