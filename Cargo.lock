@@ -1955,6 +1955,7 @@ dependencies = [
  "jiff",
  "libc",
  "mimalloc",
+ "object",
  "oem_cp",
  "quick-xml",
  "ratatui",

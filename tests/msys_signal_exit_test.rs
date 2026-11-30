@@ -7,7 +7,9 @@
 
 mod common;
 
-fn rtk_exit(code: &str) -> std::process::Output {
+use std::path::Path;
+
+fn rtk_exit(code: i32) -> std::process::Output {
     let mut cmd = common::rtk_command();
     cmd.args(["cmd", "/d", "/c", &format!("exit {code}")]);
     cmd.output().expect("run rtk")
@@ -15,20 +17,61 @@ fn rtk_exit(code: &str) -> std::process::Output {
 
 #[test]
 fn an_msys_signal_exit_comes_back_as_128_plus_the_signal() {
-    let out = rtk_exit("1536");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(134), "stderr: {stderr}");
-    assert!(stderr.contains("signal 6"), "{stderr}");
+    let git = which::which("git").ok();
+    let installed = std::env::var_os("ProgramFiles").map(|path| Path::new(&path).join("Git"));
+    let Some(bash) = git
+        .iter()
+        .flat_map(|git| git.ancestors().skip(2).take(2))
+        .chain(installed.as_deref())
+        .map(|root| root.join("usr/bin/bash.exe"))
+        .find(|path| path.is_file())
+    else {
+        eprintln!("Git for Windows bash is unavailable");
+        return;
+    };
+    let args = ["--noprofile", "--norc", "-c", "kill -s TERM $$"];
+    let child = std::process::Command::new(&bash)
+        .args(args)
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(15 << 8));
+
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bash.parent().unwrap().to_path_buf())
+            .chain(std::env::split_paths(&current_path)),
+    )
+    .unwrap();
+    for program in [&bash, &bash.with_extension(""), Path::new("bash")] {
+        let out = common::rtk_command()
+            .env("PATH", &path)
+            .arg(program)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(143), "{program:?}: {stderr}");
+        assert!(stderr.contains("signal 15"), "{stderr}");
+    }
 }
 
 #[test]
 fn ordinary_exit_codes_pass_through_unchanged() {
-    for code in [0, 1, 2, 255, 1537] {
-        let out = rtk_exit(&code.to_string());
+    for code in [0, 1, 2, 255, 256, 1536, 1537, 3840] {
+        let out = rtk_exit(code);
         assert_eq!(out.status.code(), Some(code), "exit {code}");
         assert!(
             !String::from_utf8_lossy(&out.stderr).contains("signal"),
             "exit {code}"
         );
     }
+}
+
+#[test]
+fn streamed_native_exit_keeps_all_bits() {
+    let out = common::rtk_command()
+        .args(["err", "--", "cmd", "/d", "/c", "exit 3840"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3840));
 }
