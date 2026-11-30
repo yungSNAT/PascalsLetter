@@ -1764,6 +1764,71 @@ ERROR test_ra.py::test_db - ConnectionError: db down
         );
     }
 
+    // A block for `test_a` or `test_n[1]` must not hide a summary line for `test_a_b` or `test_n[10]`.
+    #[test]
+    fn test_filter_pytest_report_all_keeps_an_id_another_id_prefixes() {
+        let output = r#"FFFF                                                                     [100%]
+=================================== FAILURES ===================================
+____________________________________ test_a ____________________________________
+t.py:2: in test_a
+E   assert 1 == 2
+__________________________________ test_n[1] ___________________________________
+t.py:6: in test_n
+E   assert 1 == 2
+=========================== short test summary info ============================
+FAILED t.py::test_a - assert 1 == 2
+FAILED t.py::test_a_b - KeyError: 'k'
+FAILED t.py::test_n[1] - assert 1 == 2
+FAILED t.py::test_n[10] - assert 10 == 2
+4 failed in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 4, "got: {result}");
+        assert!(result.contains("[FAIL] t.py::test_a_b"), "got: {result}");
+        assert!(result.contains("[FAIL] t.py::test_n[10]"), "got: {result}");
+    }
+
+    // A test that fails and then errors in teardown has a FAILURES and an ERRORS block.
+    #[test]
+    fn test_filter_pytest_report_all_teardown_error_beside_failure() {
+        let output = r#"FE                                                                       [100%]
+==================================== ERRORS ====================================
+________________________ ERROR at teardown of test_x ___________________________
+t.py:4: in db
+E   RuntimeError: close
+=================================== FAILURES ===================================
+____________________________________ test_x ____________________________________
+t.py:9: in test_x
+E   assert 1 == 2
+=========================== short test summary info ============================
+FAILED t.py::test_x - assert 1 == 2
+ERROR t.py::test_x - RuntimeError: close
+1 failed, 1 error in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 1, "got: {result}");
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(
+            result.contains("[ERROR] at teardown of test_x"),
+            "got: {result}"
+        );
+    }
+
+    // Each cut copies the id, so a line with many ` - ` would cost quadratic copying.
+    #[test]
+    fn test_has_block_for_tries_at_most_eight_cuts() {
+        let id = |cuts: usize| format!("test_c[{}]", vec!["x"; cuts + 1].join(" - "));
+        let titles: HashSet<String> = [id(7), id(8)].into_iter().collect();
+        assert!(has_block_for(
+            &titles,
+            &format!("FAILED t.py::{} - boom", id(7))
+        ));
+        assert!(!has_block_for(
+            &titles,
+            &format!("FAILED t.py::{} - boom", id(8))
+        ));
+    }
+
     // `--tb=line -rA`: FAILURES has no `___ name ___` headers, but PASSES does. A passing
     // test's block is not a failure, and its title must not hide a same-named FAILED line.
     #[test]
