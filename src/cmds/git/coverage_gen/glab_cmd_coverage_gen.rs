@@ -45,6 +45,13 @@ fn markdown_filters_prose_around_real_fences() {
 }
 
 #[test]
+fn markdown_preserves_nested_code_and_ignores_fences_in_comments() {
+    let code = "> ```text\n> <!-- keep -->\n> ```\n\n1. Item\n\n    ~~~text\n    <!-- keep too -->\n    ~~~";
+    let body = format!("<!-- hidden\n```\n-->\n{code}\n\n<!-- remove -->");
+    assert_eq!(filter_markdown_body(&body), code);
+}
+
+#[test]
 fn icons_cover_every_status() {
     assert_eq!(state_icon("locked"), "?");
     assert_eq!(pipeline_icon("canceled"), "[cancel]");

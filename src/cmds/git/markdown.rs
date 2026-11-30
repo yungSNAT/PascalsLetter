@@ -1,3 +1,4 @@
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -14,43 +15,24 @@ pub(super) static MULTI_BLANK_RE: LazyLock<Regex> =
 /// Remove template noise from Markdown prose, keeping fenced code intact.
 pub(super) fn filter_markdown_body(body: &str) -> String {
     let mut result = String::with_capacity(body.len());
-    let mut fence = None;
-    let mut segment_start = 0;
-    let mut end = 0;
-
-    for line in body.split_inclusive('\n') {
-        let start = end;
-        end += line.len();
-        let trimmed = line.trim_start_matches(' ');
-        if line.len() - trimmed.len() > 3 {
-            continue;
-        }
-        let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() else {
-            continue;
-        };
-        let length = trimmed.bytes().take_while(|&byte| byte == marker).count();
-        let rest = &trimmed[length..];
-        if let Some((opened_with, minimum)) = fence {
-            if marker == opened_with
-                && length >= minimum
-                && rest.trim_end_matches([' ', '\t', '\r', '\n']).is_empty()
-            {
-                result.push_str(&body[segment_start..end]);
-                segment_start = end;
-                fence = None;
+    let mut prose_start = 0;
+    for (event, range) in Parser::new(body).into_offset_iter() {
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
+            // Keep container markers, indentation and the original line endings.
+            let start = prose_start
+                + body[prose_start..range.start]
+                    .rfind('\n')
+                    .map_or(0, |newline| newline + 1);
+            let mut end = range.end;
+            if !body[..end].ends_with('\n') {
+                end += body[end..].split_inclusive('\n').next().map_or(0, str::len);
             }
-        } else if length >= 3 && (marker == b'~' || !rest.contains('`')) {
-            filter_prose(&mut result, &body[segment_start..start]);
-            segment_start = start;
-            fence = Some((marker, length));
+            filter_prose(&mut result, &body[prose_start..start]);
+            result.push_str(&body[start..end]);
+            prose_start = end;
         }
     }
-
-    if fence.is_some() {
-        result.push_str(&body[segment_start..]);
-    } else {
-        filter_prose(&mut result, &body[segment_start..]);
-    }
+    filter_prose(&mut result, &body[prose_start..]);
     result.trim().to_owned()
 }
 
