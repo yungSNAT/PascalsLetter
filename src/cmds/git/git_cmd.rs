@@ -3868,7 +3868,8 @@ fn run_pull(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32>
 
 /// git takes any unambiguous prefix of a long option (`--form` for `--format`, `--p` for
 /// `--points-at`), so a long option names one of `names` when it is a prefix of one of them. A
-/// prefix git finds ambiguous makes git fail, and rtk passes that failure through.
+/// prefix git finds ambiguous makes git fail, and rtk passes that failure through. An exact
+/// option name wins over a longer one it prefixes, so callers exclude such names.
 fn names_long_option(name: &str, names: &[&str]) -> bool {
     !name.is_empty() && names.iter().any(|n| n.starts_with(name))
 }
@@ -3913,10 +3914,14 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     // Detect write operations: delete, rename, copy, upstream tracking
     let has_action_flag = tokens.iter().any(|t| match t.kind {
         TokenKind::Short => matches!(t.text, "C" | "D" | "M" | "c" | "d" | "m" | "u"),
-        TokenKind::Long => names_long_option(
-            t.text,
-            &["edit-description", "set-upstream-to", "unset-upstream"],
-        ),
+        // The hidden exact `--set-upstream` is not a prefix of `--set-upstream-to`.
+        TokenKind::Long => {
+            t.text != "set-upstream"
+                && names_long_option(
+                    t.text,
+                    &["edit-description", "set-upstream-to", "unset-upstream"],
+                )
+        }
         _ => false,
     });
 
