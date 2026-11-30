@@ -3,11 +3,10 @@ name: VirusTotal
 # Uploads each file of a published release to VirusTotal and links the reports in the
 # release notes. It needs the repository secret VT_API_KEY.
 on:
-  # A release made with GITHUB_TOKEN raises no release event, so follow the release workflow.
-  workflow_run:
-    workflows:
-      - Release
-    types: [completed]
+  # The Release workflow leaves a draft, whose files cannot be fetched by URL, so scan
+  # when a maintainer publishes it.
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -20,15 +19,10 @@ permissions:
 
 jobs:
   scan:
-    if: >-
-      github.event_name == 'workflow_dispatch'
-      || (github.event.workflow_run.conclusion == 'success'
-          && github.event.workflow_run.event == 'push'
-          && github.event.workflow_run.head_repository.full_name == github.repository)
     permissions:
       contents: write # The reusable workflow edits the release notes in a separate job.
     uses: ryanduguid/release-policy/.github/workflows/virustotal-release.yml@430a87326d3ac2742f5db14ec7c34f77cc72401b # v0.5.0-15-g494674a
     with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
     secrets:
       vt-api-key: ${{ secrets.VT_API_KEY }}
