@@ -94,7 +94,7 @@ def _pre_tool_call(tool_name=None, args=None, **_kwargs):
 
         try:
             result = subprocess.run(
-                [_rtk_path, "rewrite", command],
+                [_rtk_path, "rewrite", "--", command],
                 shell=False,
                 stdin=subprocess.DEVNULL,
                 timeout=_rewrite_timeout(),
