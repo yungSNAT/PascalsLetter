@@ -17,8 +17,7 @@ fn adjacent_failure_blocks_are_kept_up_to_the_display_limit() {
          {failures} runs, {failures} assertions, {failures} failures, 0 errors, 0 skips"
     );
 
-    // Each block's header line is left unpinned: it is numbered twice today
-    // ("1. 1) Failure:").
+    // The header line is pinned in `rake_cmd.rs`'s tests.
     let output = filter_minitest_output(&input);
     assert!(
         output.starts_with(&format!(
