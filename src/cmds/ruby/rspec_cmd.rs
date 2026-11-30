@@ -216,6 +216,12 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     if s.pending_count > 0 {
         result.push_str(&format!(", {} pending", s.pending_count));
     }
+    if s.errors_outside_of_examples_count > 0 {
+        result.push_str(&format!(
+            ", {} errors outside of examples",
+            s.errors_outside_of_examples_count
+        ));
+    }
     result.push_str(&format!(" ({:.2}s)\n", s.duration));
 
     let failures: Vec<&RspecExample> = rspec
@@ -1021,6 +1027,16 @@ rspec ./spec/models/user_spec.rb:5 # User is valid
     fn test_has_format_flag_equals() {
         let args = ["--format=json".to_string()];
         assert!(args.iter().any(|a| a.starts_with("--format=")));
+    }
+
+    #[test]
+    fn test_errors_outside_examples_are_reported_when_examples_ran() {
+        let json = r#"{"examples": [], "summary": {"duration": 0.5, "example_count": 4,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 4 passed, 0 failed, 1 errors outside of examples (0.50s)"
+        );
     }
 }
 
