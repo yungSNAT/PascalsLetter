@@ -498,6 +498,9 @@ fn git_branch_abbreviated_shaping_options_print_as_git() {
         &["branch", "--p", "HEAD"],
         &["branch", "--l", "z*"],
         &["branch", "--sh"],
+        // The exact hidden `--set-upstream` beats the longer `--set-upstream-to`;
+        // with no branch name git lists.
+        &["branch", "--set-upstream"],
     ] {
         assert_rtk_git_prints_as_git(dir.path(), args);
     }
@@ -509,6 +512,14 @@ fn git_branch_abbreviated_shaping_options_print_as_git() {
 fn git_branch_forked_lists_as_git() {
     let dir = init_git_repo();
     git_in_dir(dir.path(), &["branch", "--track", "zeta", "main"]);
+    // git before 2.56 has no `--forked` and exits 129.
+    let forked = git(dir.path())
+        .args(["branch", "--forked", "main"])
+        .output()
+        .expect("spawn git");
+    if !forked.status.success() {
+        return;
+    }
     for args in [
         &["branch", "--forked", "main"][..],
         &["branch", "--forked=main"],
