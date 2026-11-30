@@ -1,6 +1,6 @@
-//! `rtk pnpm list` and `rtk pnpm install` against a failing `pnpm` stub on PATH. pnpm reports
-//! many failures on stdout (`pnpm list --json` prints its error object there), so a failure
-//! must keep both streams and the status.
+//! `rtk pnpm list` and `rtk pnpm install` against a failing `pnpm` stub on PATH that writes to
+//! both streams. A failure must keep both streams and the status, whichever one pnpm uses
+//! (pnpm 12.23.0 writes an `install` error to stderr).
 
 #![cfg(unix)]
 
