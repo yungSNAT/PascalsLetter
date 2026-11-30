@@ -134,6 +134,33 @@ fn gh_lone_escaped_identifier_is_still_hoisted() {
 }
 
 #[test]
+fn gh_view_preserves_comments_with_each_flag_spelling() {
+    for command in ["issue", "pr"] {
+        for flag in ["--comments", "-c", "--comments=true", "-c=true"] {
+            let argv = gh_argv(&["gh", command, "view", "42", flag]);
+            assert_eq!(argv, [command, "view", "42", flag]);
+        }
+    }
+}
+
+#[test]
+fn gh_view_keeps_filtering_when_comments_are_disabled_or_escaped() {
+    for command in ["issue", "pr"] {
+        for options in [
+            &["--comments=false"][..],
+            &["-c", "--comments=false"],
+            &["--", "-c"],
+        ] {
+            let mut args = vec!["gh", command, "view", "42"];
+            args.extend_from_slice(options);
+            let argv = gh_argv(&args);
+            assert!(argv.iter().any(|arg| arg == "--json"), "{argv:?}");
+            assert_eq!(&argv[argv.len() - options.len()..], options);
+        }
+    }
+}
+
+#[test]
 fn gh_double_dash_inside_a_filtered_subcommand_is_preserved() {
     let argv = gh_argv(&["gh", "pr", "list", "--", "--state", "open"]);
     assert_eq!(
