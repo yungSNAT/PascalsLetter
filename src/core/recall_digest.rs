@@ -11,7 +11,7 @@ const DIGEST_MAX_LINE_CHARS: usize = 200;
 
 static DIGEST_SIGNAL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)(?:(?:errors?|exception)\b|\b(?:fatal|panic(?:ked)?|fail(?:ed|ures?)?|traceback|assert(?:ion)?|warn(?:ings?)?)\b)",
+        r"(?i)(?:(?:errors?|exceptions?)\b|\b(?:fatal|panic(?:s|ked)?|fail(?:ed|ures?)?|tracebacks?|assert(?:ions?)?|warn(?:ings?)?)\b)",
     )
     .expect("static digest signal regex")
 });
@@ -129,7 +129,7 @@ fn clip_digest_line(raw: &[u8]) -> (String, bool) {
 }
 
 fn header_command(command: &str) -> String {
-    let command = command.trim_end();
+    let command = command.trim();
     let first = command.split(['\r', '\n']).next().unwrap_or_default();
     let (mut text, clipped) = clip_digest_line(first.as_bytes());
     if first.len() < command.len() && !clipped {
