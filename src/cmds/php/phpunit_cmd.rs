@@ -454,6 +454,30 @@ Tests: 1, Assertions: 0, Errors: 1."#;
             "got: {result}"
         );
     }
+
+    #[test]
+    fn test_phpunit_footer_whose_failures_and_errors_overflow_a_sum_keeps_both() {
+        let max = usize::MAX;
+        let result = filter_phpunit_output(&format!(
+            "FAILURES!\nTests: 3, Assertions: 5, Failures: {max}, Errors: 1.\n"
+        ));
+        assert_eq!(
+            result,
+            format!("PHPUnit: 3 tests, 5 assertions, {max} failures, 1 errors")
+        );
+    }
+
+    #[test]
+    fn test_phpunit_footers_whose_failures_overflow_saturate() {
+        let max = usize::MAX;
+        let result = filter_phpunit_output(&format!(
+            "Tests: 3, Assertions: 5, Failures: {max}.\nTests: 3, Assertions: 5, Failures: 1.\n"
+        ));
+        assert_eq!(
+            result,
+            format!("PHPUnit: 3 tests, 5 assertions, {max} failures")
+        );
+    }
 }
 
 #[cfg(test)]

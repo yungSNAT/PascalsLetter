@@ -362,6 +362,41 @@ mod tests {
     }
 
     #[test]
+    fn summarize_tests_saturates_a_count_too_large_for_usize() {
+        let mut result = Vec::new();
+        summarize_tests("99999999999999999999 failed", &mut result);
+        assert!(
+            result.contains(&format!("   [FAIL] {} failed", usize::MAX)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_lists_a_failed_test_whose_name_ends_in_a_digit() {
+        assert_eq!(extract_number("test_0 failed", "failed"), None);
+        let mut result = Vec::new();
+        summarize_tests("test_0 failed", &mut result);
+        assert!(
+            result.contains(&"   • test_0 failed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_keeps_a_skip_count_that_a_later_zero_follows() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: ok. 3 passed; 0 failed; 2 ignored\n\
+             test result: ok. 5 passed; 0 failed; 0 ignored",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   skip 2 skipped".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn summarize_tests_counts_each_kind() {
         let mut result = Vec::new();
         summarize_tests(
