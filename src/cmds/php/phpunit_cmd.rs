@@ -94,7 +94,7 @@ pub(crate) fn filter_phpunit_output(output: &str) -> String {
 
     if failures.is_empty() {
         let counts = parse_counts(output);
-        if counts.failures + counts.errors > 0 {
+        if counts.failures > 0 || counts.errors > 0 {
             return build_phpunit_summary(output, &failures);
         }
         if counts.tests > 0 {
@@ -199,8 +199,10 @@ fn parse_counts(output: &str) -> Counts {
             match key {
                 "Tests:" => counts.tests = val,
                 "Assertions:" => counts.assertions = val,
-                k if k.starts_with("Failures") => counts.failures += val,
-                k if k.starts_with("Errors") => counts.errors += val,
+                k if k.starts_with("Failures") => {
+                    counts.failures = counts.failures.saturating_add(val)
+                }
+                k if k.starts_with("Errors") => counts.errors = counts.errors.saturating_add(val),
                 k if k.starts_with("Skipped") => counts.skipped = val,
                 _ => {}
             }

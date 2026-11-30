@@ -166,7 +166,7 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
         if (lower.contains("skipped") || lower.contains("ignored"))
             && let Some(n) = extract_number(&lower, "skipped").or(extract_number(&lower, "ignored"))
         {
-            skipped = n;
+            skipped = skipped.max(n);
         }
     }
 
@@ -334,16 +334,17 @@ fn summarize_generic(output: &str, result: &mut Vec<String>) {
 }
 
 /// `<count> <word>` for each word `summarize_tests` counts, compiled once rather than per line.
+/// `\b` keeps the digits ending a name such as `test_0` from reading as a count.
 static COUNT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d+)\s*(passed|failed|skipped|ignored)").unwrap());
+    LazyLock::new(|| Regex::new(r"\b(\d+)\s*(passed|failed|skipped|ignored)").unwrap());
 
 /// The count before the first `after` in `text`; `after` is one of `COUNT_RE`'s words.
+/// A count too large for `usize` saturates rather than vanishing.
 fn extract_number(text: &str, after: &str) -> Option<usize> {
     COUNT_RE
         .captures_iter(text)
         .find(|c| &c[2] == after)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse().ok())
+        .map(|c| c[1].parse().unwrap_or(usize::MAX))
 }
 
 #[cfg(test)]
