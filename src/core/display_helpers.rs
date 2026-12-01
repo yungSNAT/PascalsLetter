@@ -10,9 +10,11 @@ use crate::core::utils::format_tokens;
 pub fn format_duration(ms: u64) -> String {
     if ms < 1000 {
         format!("{}ms", ms)
-    } else if ms < 60_000 {
+    } else if ms < 59_950 {
+        // From 59,950 ms one decimal place would round up to "60.0s".
         format!("{:.1}s", ms as f64 / 1000.0)
     } else {
+        let ms = ms.max(60_000);
         let minutes = ms / 60_000;
         let seconds = (ms % 60_000) / 1000;
         format!("{}m{}s", minutes, seconds)
