@@ -529,6 +529,117 @@ fn git_branch_forked_lists_as_git() {
     }
 }
 
+/// `--delete-merged <pattern> --dry-run` (git 2.56) prints which branches would
+/// be deleted, so rtk must keep that output instead of collapsing it to `ok`.
+#[test]
+fn git_branch_delete_merged_dry_run_prints_as_git() {
+    let dir = init_git_repo();
+    for args in [
+        &["config", "remote.origin.url", "."][..],
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        &["branch", "--track", "feat", "origin/main"],
+    ] {
+        git_in_dir(dir.path(), args);
+    }
+
+    let probe = git(dir.path())
+        .args(["branch", "--delete-merged", "origin/main", "--dry-run"])
+        .output()
+        .expect("spawn git");
+    if probe.status.success() {
+        for args in [
+            &["branch", "--delete-merged", "origin/main", "--dry-run"][..],
+            &["branch", "--dry-run", "--delete-merged=origin/main"],
+            &["branch", "--delete-merged", "origin/no*", "--dry-run"],
+        ] {
+            assert_rtk_git_prints_as_git(dir.path(), args);
+        }
+        let (stdout, stderr, code) = rtk_output_in_dir(
+            dir.path(),
+            &[
+                "git",
+                "branch",
+                "--delete-merged",
+                "origin/main",
+                "--dry-run",
+                "--no-dry-run",
+            ],
+        );
+        assert_eq!((stdout.as_str(), code), ("ok\n", Some(0)), "{stderr}");
+        let check = git(dir.path())
+            .args(["branch", "--list", "feat"])
+            .output()
+            .expect("spawn git");
+        assert!(String::from_utf8_lossy(&check.stdout).trim().is_empty());
+    }
+
+    // Cover dry-run and delete-merged paths on CI runners with git < 2.56.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub_dir = tempfile::tempdir().expect("tempdir");
+        let stub = stub_dir.path().join("git");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\ncase \"$*\" in\n*--no-dry-run*|*--delete-merged*) \
+             case \"$*\" in *origin/no*--dry-run*) ;; \
+             *--no-dry-run*) printf 'Deleted branch feat (was 0123456).\\n' ;; \
+             *--dry-run*) printf 'Would delete branch feat (was 0123456).\\n' ;; \
+             *) printf 'Deleted branch feat (was 0123456).\\n' ;; esac ;;\nesac\n",
+        )
+        .expect("write stub");
+        let mut perms = std::fs::metadata(&stub).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).expect("chmod");
+        let path = format!(
+            "{}:{}",
+            stub_dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for (args, expected) in [
+            (
+                &["branch", "--delete-merged", "origin/main", "--dry-run"][..],
+                "Would delete branch feat (was 0123456).\n",
+            ),
+            (
+                &["branch", "--delete-merged", "origin/no*", "--dry-run"],
+                "",
+            ),
+            (
+                &[
+                    "branch",
+                    "--delete-merged",
+                    "origin/main",
+                    "--dry-run",
+                    "--no-dry-run",
+                ],
+                "ok\n",
+            ),
+        ] {
+            let out = common::rtk_command()
+                .env("LC_ALL", "C")
+                .env("PATH", &path)
+                .current_dir(dir.path())
+                .arg("git")
+                .args(args)
+                .output()
+                .expect("spawn rtk");
+            assert_eq!(
+                (
+                    String::from_utf8_lossy(&out.stdout).as_ref(),
+                    out.status.code()
+                ),
+                (expected, Some(0))
+            );
+        }
+    }
+}
+
 /// Abbreviated `--set-upstream-to` and `--unset-upstream` are writes, as
 /// their full names are: rtk prints `ok`, not git's message as a listing.
 #[test]
