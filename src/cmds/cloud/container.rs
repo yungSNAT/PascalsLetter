@@ -384,29 +384,35 @@ fn format_kubectl_pods(json: &Value) -> String {
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or("-");
         let name = pod["metadata"]["name"].as_str().unwrap_or("-");
         let phase = pod["status"]["phase"].as_str().unwrap_or("Unknown");
-        let containers = pod["status"]["containerStatuses"].as_array();
+        // Init containers too: one crash-looping keeps the pod `Pending`.
+        let containers = || {
+            ["initContainerStatuses", "containerStatuses"]
+                .into_iter()
+                .filter_map(|key| pod["status"][key].as_array())
+                .flatten()
+        };
 
-        for c in containers.into_iter().flatten() {
+        for c in containers() {
             restarts_total += c["restartCount"].as_i64().unwrap_or(0);
         }
         // A crash-looping pod keeps the phase `Running`, so the reason is read first:
         // `waiting` in the back-off, `terminated` between the crash and the back-off.
-        let crashing = containers
-            .into_iter()
-            .flatten()
-            .filter_map(|c| {
-                let state = &c["state"];
-                state["waiting"]["reason"]
-                    .as_str()
-                    .or(state["terminated"]["reason"].as_str())
-            })
-            .find(|w| w.contains("CrashLoop") || w.contains("Error"));
+        let crashing = containers().find_map(|c| {
+            let state = &c["state"];
+            let reason = state["waiting"]["reason"]
+                .as_str()
+                .or(state["terminated"]["reason"].as_str())
+                .unwrap_or_default();
+            if reason.contains("CrashLoop") || reason.contains("Error") || reason == "OOMKilled" {
+                return Some(reason.to_string());
+            }
+            match state["terminated"]["exitCode"].as_i64() {
+                Some(code) if code != 0 => Some(format!("exit {code}")),
+                _ => None,
+            }
+        });
 
         match (phase, crashing) {
-            ("Pending", _) => {
-                pending += 1;
-                issues.push(format!("{}/{} Pending", ns, name));
-            }
             ("Failed" | "Error", _) => {
                 failed += 1;
                 issues.push(format!("{}/{} {}", ns, name, phase));
@@ -414,6 +420,10 @@ fn format_kubectl_pods(json: &Value) -> String {
             (_, Some(reason)) => {
                 failed += 1;
                 issues.push(format!("{}/{} {}", ns, name, reason));
+            }
+            ("Pending", None) => {
+                pending += 1;
+                issues.push(format!("{}/{} Pending", ns, name));
             }
             ("Running", None) => running += 1,
             ("Succeeded", None) => succeeded += 1,
