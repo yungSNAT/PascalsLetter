@@ -650,6 +650,185 @@ fn period_fixture(granularity: &str, key: &str, date: &str) -> String {
     json!({(granularity): rows}).to_string()
 }
 
+fn summary_text(sandbox: &Sandbox, fixture: &str, verbose: bool) -> String {
+    sandbox.stub(&[(fixture, 0)]);
+    let mut command = sandbox.command();
+    if verbose {
+        command.arg("-v");
+    }
+    let out = command
+        .arg("cc-economics")
+        .output()
+        .expect("run default economics summary");
+    assert_success(&out);
+    assert_eq!(
+        fs::read_to_string(sandbox.root.path().join("calls")).expect("read call log"),
+        "<monthly><--json><--since><20250101>\n"
+    );
+    String::from_utf8(out.stdout).expect("UTF-8 economics summary")
+}
+
+#[test]
+fn default_summary_reports_no_data_for_an_empty_month() {
+    let sandbox = Sandbox::new();
+    let summary = summary_text(&sandbox, r#"{"monthly":[]}"#, false);
+    assert_eq!(
+        summary.trim(),
+        "No data available. Run some rtk commands to start tracking."
+    );
+}
+
+#[test]
+fn default_summary_leaves_usage_prices_blank_for_tracker_only_data() {
+    let sandbox = Sandbox::new();
+    sandbox.seed(&[("2026-09-30", 1)]);
+    let summary = summary_text(&sandbox, r#"{"monthly":[]}"#, false);
+    let words: Vec<_> = summary.split_whitespace().collect();
+    assert!(words.windows(3).any(|w| w == ["RTK", "commands:", "1"]));
+    assert!(words.windows(3).any(|w| w == ["Tokens", "saved:", "800"]));
+    assert!(summary.contains("Input token pricing:   —"), "{summary}");
+    assert!(!summary.contains("Derived input CPT"), "{summary}");
+    assert!(!summary.contains("Legacy metrics"), "{summary}");
+}
+
+#[test]
+fn verbose_default_summary_renders_weighted_and_legacy_estimates() {
+    for (cost, expected) in [
+        (
+            2.7,
+            ["$8.00 (296.3%)", "$18.00 (666.7%)", "$6.00 (222.22%)"],
+        ),
+        (0.0, ["$0.0000 (0.0%)", "$0.0000 (0.0%)", "$0.0000 (0.00%)"]),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.seed(&[("2026-09-30", 1)]);
+        let mut fixture: Value =
+            serde_json::from_str(&period_fixture("monthly", "month", "2026-09"))
+                .expect("parse monthly fixture");
+        fixture["monthly"][0]["totalCost"] = json!(cost);
+        let summary = summary_text(&sandbox, &fixture.to_string(), true);
+        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (label, estimate) in [
+            "Input token pricing:",
+            "Active (OVERESTIMATES):",
+            "Blended (UNDERESTIMATES):",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert!(
+                summary.contains(&format!("{label} {estimate}")),
+                "{summary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_ccusage_preserves_daily_tracker_data() {
+    let sandbox = Sandbox::new();
+    sandbox.seed(&[("2026-09-30", 1)]);
+    let out = sandbox
+        .command()
+        .args(["cc-economics", "--daily", "--format", "json"])
+        .output()
+        .expect("run daily economics without ccusage on PATH");
+    assert_success(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ccusage not found"));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid daily JSON");
+    let rows = report["daily"].as_array().expect("daily rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["label"], "2026-09-30");
+    assert_eq!(rows[0]["rtk_commands"], 1);
+    assert_eq!(rows[0]["rtk_saved_tokens"], 800);
+    for key in [
+        "cc_cost",
+        "savings_weighted",
+        "savings_active",
+        "savings_blended",
+    ] {
+        assert!(rows[0][key].is_null(), "{key}: {}", rows[0]);
+    }
+}
+
+#[test]
+fn verbose_summary_omits_legacy_estimates_when_usage_is_unavailable() {
+    let sandbox = Sandbox::new();
+    sandbox.seed(&[("2026-09-30", 1)]);
+    let summary = summary_text(&sandbox, r#"{"monthly":[]}"#, true);
+    assert!(
+        summary.contains("Legacy metrics (reference only):"),
+        "{summary}"
+    );
+    assert!(!summary.contains("Active (OVERESTIMATES)"), "{summary}");
+    assert!(!summary.contains("Blended (UNDERESTIMATES)"), "{summary}");
+}
+
+#[test]
+fn daily_reports_distinguish_joined_and_single_source_rows() {
+    let sandbox = Sandbox::new();
+    sandbox.seed(&[("2026-09-28", 1), ("2026-09-30", 1)]);
+    let mut usage: Value =
+        serde_json::from_str(&fixture("date", &[("2026-09-28", 1), ("2026-09-29", 2)]))
+            .expect("parse daily fixture");
+    let daily = json!({"daily": usage["weekly"].take()}).to_string();
+    sandbox.stub(&[(&daily, 0), (&daily, 0), (&daily, 0)]);
+
+    for (args, header, expected_rows) in [
+        (
+            &["-v", "cc-economics", "--daily"][..],
+            "Period Spent Saved Savings Active$ Blended$ RTK Cmds",
+            [
+                "2026-09-28 $2.70 800 $8.00 $18.00 $6.00 1",
+                "2026-09-29 $5.40 — — — — —",
+                "2026-09-30 — 800 — — — 1",
+            ],
+        ),
+        (
+            &["cc-economics", "--daily"][..],
+            "Period Spent Saved Savings RTK Cmds",
+            [
+                "2026-09-28 $2.70 800 $8.00 1",
+                "2026-09-29 $5.40 — — —",
+                "2026-09-30 — 800 — 1",
+            ],
+        ),
+        (
+            &["cc-economics", "--daily", "--format", "csv"][..],
+            CSV_HEADER.trim_end(),
+            [
+                "2026-09-28,2.7000,100,20,40,200,120,360,800,8.0000,18.0000,6.0000,1",
+                "2026-09-29,5.4000,200,40,80,400,240,720,,,,,",
+                "2026-09-30,,,,,,,,800,,,,1",
+            ],
+        ),
+    ] {
+        let out = sandbox
+            .command()
+            .args(args)
+            .output()
+            .expect("run daily report");
+        assert_success(&out);
+        let output = String::from_utf8(out.stdout).expect("UTF-8 daily report");
+        let lines: Vec<_> = output
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert!(lines.iter().any(|line| line == header), "{output}");
+        let rows: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("2026-"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(rows, expected_rows);
+    }
+
+    assert_eq!(
+        fs::read_to_string(sandbox.root.path().join("calls")).expect("read call log"),
+        "<daily><--json><--since><20250101>\n".repeat(3)
+    );
+}
+
 #[test]
 fn ignored_monday_retry_preserves_all_report_sections() {
     // Model ccusage 18's observed response with either an empty config or
