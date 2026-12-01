@@ -1260,6 +1260,7 @@ mod tests {
             "cargo"
         );
         assert_eq!(program("cat <<\\EOF && echo ok\nmake\nEOF"), "cat");
+        assert_eq!(program("echo ok <<\\"), "echo");
         assert_eq!(program("echo \"\\\"<<\" && \\ls"), "echo");
         assert_eq!(program("# <<EOF\ncargo test"), "cargo");
         assert_eq!(program("cd x <<< \"hello\"\nmake"), "make");
