@@ -3829,7 +3829,9 @@ fn run_cli() -> Result<i32> {
                 };
                 match launch {
                     core::shell::Launch::Ready(mut prepared) => match prepared.status() {
-                        Ok(status) => core::utils::exit_code_from_status(&status, "run"),
+                        Ok(status) => {
+                            core::utils::exit_code_from_command(&prepared, &status, "run")
+                        }
                         Err(error) => {
                             let error = anyhow::Error::new(error)
                                 .context(format!("Failed to execute {description}"));
@@ -3967,8 +3969,9 @@ fn run_cli() -> Result<i32> {
                 }
             }
 
+            let mut bypass_cmd = core::utils::resolved_command(cmd_name.as_ref());
             let mut child = ChildGuard(Some(
-                core::utils::resolved_command(cmd_name.as_ref())
+                bypass_cmd
                     .child_args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -4064,7 +4067,7 @@ fn run_cli() -> Result<i32> {
                 &full_output,
             );
 
-            core::utils::exit_code_from_status(&status, &cmd_name)
+            core::utils::exit_code_from_command(&bypass_cmd, &status, &cmd_name)
         }
 
         Commands::Trust { list, yes } => {

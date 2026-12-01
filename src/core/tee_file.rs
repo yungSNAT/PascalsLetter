@@ -112,7 +112,12 @@ pub(crate) fn get_tee_dir(cfg: &RetrieverConfig) -> Option<PathBuf> {
     super::user_dirs::data().map(|d| d.join("tee"))
 }
 
-fn cleanup_old_files(dir: &Path, max_files: usize, keep: Option<&Path>) {
+/// Files this process has written. One call may write more than `tee_max_files`
+/// (pipe grep tees one per truncated file); rotation must not delete a file whose
+/// path the same call has already handed out in a hint.
+static WRITTEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn cleanup_old_files(dir: &Path, max_files: usize, keep: &[PathBuf]) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -127,7 +132,7 @@ fn cleanup_old_files(dir: &Path, max_files: usize, keep: Option<&Path>) {
     let to_remove = entries.len() - max_files;
     for entry in entries
         .iter()
-        .filter(|entry| Some(entry.path().as_path()) != keep)
+        .filter(|entry| !keep.contains(&entry.path()))
         .take(to_remove)
     {
         // nosemgrep: filesystem-deletion
@@ -152,7 +157,7 @@ fn write_tee_file(
     let slug = sanitize_slug(slug);
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let filename = format!("{}_{}.log", epoch, slug);
-    write_named_tee_file(raw, &filename, dir, max_file_size, max_files)
+    write_tee_inner(raw, &filename, dir, max_file_size, max_files, true)
 }
 
 pub(crate) fn write_named_tee_file(
@@ -161,6 +166,19 @@ pub(crate) fn write_named_tee_file(
     dir: &Path,
     max_file_size: usize,
     max_files: usize,
+) -> Option<PathBuf> {
+    write_tee_inner(raw, filename, dir, max_file_size, max_files, false)
+}
+
+/// `protect_call` spares every file this process has written from rotation, for
+/// callers whose single call can hand out more hints than `max_files`.
+fn write_tee_inner(
+    raw: &str,
+    filename: &str,
+    dir: &Path,
+    max_file_size: usize,
+    max_files: usize,
+    protect_call: bool,
 ) -> Option<PathBuf> {
     if max_files == 0 || max_file_size == 0 {
         return None;
@@ -194,8 +212,17 @@ pub(crate) fn write_named_tee_file(
     use std::io::Write;
     file.write_all(content.as_bytes()).ok()?;
     // A same-second slug or future-dated legacy filename can sort after this
-    // write. Never rotate away the output the returned hint is about to name.
-    cleanup_old_files(dir, max_files, Some(&filepath));
+    // write, and one call can write many files. Never rotate away any output
+    // this process's hints name.
+    if !protect_call {
+        cleanup_old_files(dir, max_files, std::slice::from_ref(&filepath));
+        return Some(filepath);
+    }
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !written.contains(&filepath) {
+        written.push(filepath.clone());
+    }
+    cleanup_old_files(dir, max_files, &written);
     Some(filepath)
 }
 
@@ -518,6 +545,17 @@ mod tests {
     }
 
     #[test]
+    fn test_one_call_never_rotates_away_its_own_files() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..21)
+            .map(|i| {
+                write_tee_file("x", &format!("a{i}"), tmpdir.path(), 1000, 20).expect("tee file")
+            })
+            .collect();
+        assert!(paths.iter().all(|p| p.exists()));
+    }
+
+    #[test]
     fn test_cleanup_old_files() {
         let tmpdir = tempfile::tempdir().unwrap();
         let dir = tmpdir.path();
@@ -525,7 +563,7 @@ mod tests {
             let filename = format!("{:010}_{}.log", 1000000 + i, "test");
             fs::write(dir.join(&filename), "content").unwrap();
         }
-        cleanup_old_files(dir, 20, None);
+        cleanup_old_files(dir, 20, &[]);
         let remaining: Vec<_> = fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).collect();
         assert_eq!(remaining.len(), 20);
         for i in 0..5 {

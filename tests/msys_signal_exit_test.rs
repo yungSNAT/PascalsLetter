@@ -15,21 +15,31 @@ fn rtk_exit(code: i32) -> std::process::Output {
     cmd.output().expect("run rtk")
 }
 
-#[test]
-fn an_msys_signal_exit_comes_back_as_128_plus_the_signal() {
+fn git_bash() -> Option<std::path::PathBuf> {
     let git = which::which("git").ok();
     let installed = std::env::var_os("ProgramFiles").map(|path| Path::new(&path).join("Git"));
-    let Some(bash) = git
+    let bash = git
         .iter()
         .flat_map(|git| git.ancestors().skip(2).take(2))
         .chain(installed.as_deref())
         .map(|root| root.join("usr/bin/bash.exe"))
-        .find(|path| path.is_file())
-    else {
-        eprintln!("Git for Windows bash is unavailable");
+        .find(|path| path.is_file());
+    if bash.is_none() {
+        eprintln!(
+            "SKIPPED: Git for Windows bash.exe not found next to git or in %ProgramFiles%/Git"
+        );
+    }
+    bash
+}
+
+const KILL_SELF: [&str; 4] = ["--noprofile", "--norc", "-c", "kill -s TERM $$"];
+
+#[test]
+fn an_msys_signal_exit_comes_back_as_128_plus_the_signal() {
+    let Some(bash) = git_bash() else {
         return;
     };
-    let args = ["--noprofile", "--norc", "-c", "kill -s TERM $$"];
+    let args = KILL_SELF;
     let child = std::process::Command::new(&bash)
         .args(args)
         .status()
@@ -52,6 +62,24 @@ fn an_msys_signal_exit_comes_back_as_128_plus_the_signal() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(143), "{program:?}: {stderr}");
         assert!(stderr.contains("signal 15"), "{stderr}");
+    }
+}
+
+#[test]
+fn bypass_and_direct_run_decode_the_msys_signal_too() {
+    let Some(bash) = git_bash() else {
+        return;
+    };
+    for subcommand in ["bypass", "run"] {
+        let out = common::rtk_command()
+            .arg(subcommand)
+            .arg(&bash)
+            .args(KILL_SELF)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(143), "{subcommand}: {stderr}");
+        assert!(stderr.contains("signal 15"), "{subcommand}: {stderr}");
     }
 }
 
