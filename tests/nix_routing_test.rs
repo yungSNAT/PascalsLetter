@@ -170,7 +170,7 @@ fn search_is_filtered_everything_else_passes_through() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0));
     assert!(
-        stderr.contains("Running: nix search nixpkgs ^jq"),
+        stderr.contains("Running: nix search nixpkgs '^jq'"),
         "{stderr}"
     );
 }
