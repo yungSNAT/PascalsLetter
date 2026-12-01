@@ -480,6 +480,79 @@ fn git_branch_user_shaped_output_prints_as_git() {
     }
 }
 
+/// git takes any unambiguous prefix of a long option, so `--form`, `--so` and
+/// `--colu` shape the output just as the full names do. A separate value
+/// (`--form %(refname)`) belongs to the option, not a new branch name: before,
+/// it sent the listing down the branch-creation path, which prints `ok`.
+#[test]
+fn git_branch_abbreviated_shaping_options_print_as_git() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "zeta"]);
+    for args in [
+        &["branch", "--form=%(refname)"][..],
+        &["branch", "--form", "%(refname)"],
+        &["branch", "--so=-refname"],
+        &["branch", "--so", "-refname"],
+        &["branch", "--list", "--colu=always"],
+        // 1-character prefixes git reads as --points-at and --list.
+        &["branch", "--p", "HEAD"],
+        &["branch", "--l", "z*"],
+        &["branch", "--sh"],
+        // The exact hidden `--set-upstream` beats the longer `--set-upstream-to`;
+        // with no branch name git lists.
+        &["branch", "--set-upstream"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
+/// `--forked <branch>` (git 2.56) lists the branches whose upstream matches
+/// `<branch>`: its value is not a new branch name.
+#[test]
+fn git_branch_forked_lists_as_git() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "--track", "zeta", "main"]);
+    // git before 2.56 has no `--forked` and exits 129.
+    let forked = git(dir.path())
+        .args(["branch", "--forked", "main"])
+        .output()
+        .expect("spawn git");
+    if !forked.status.success() {
+        return;
+    }
+    for args in [
+        &["branch", "--forked", "main"][..],
+        &["branch", "--forked=main"],
+        &["branch", "--fork", "main"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
+/// Abbreviated `--set-upstream-to` and `--unset-upstream` are writes, as
+/// their full names are: rtk prints `ok`, not git's message as a listing.
+#[test]
+fn git_branch_abbreviated_upstream_options_write_and_print_ok() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["checkout", "-q", "-b", "zeta"]);
+    let upstream = || {
+        let out = git(dir.path())
+            .args(["config", "branch.zeta.merge"])
+            .output()
+            .expect("spawn git");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let (stdout, stderr, code) =
+        rtk_output_in_dir(dir.path(), &["git", "branch", "--set-upstream-t", "main"]);
+    assert_eq!((stdout.as_str(), code), ("ok\n", Some(0)), "{stderr}");
+    assert_eq!(upstream(), "refs/heads/main");
+
+    let (stdout, stderr, code) = rtk_output_in_dir(dir.path(), &["git", "branch", "--un"]);
+    assert_eq!((stdout.as_str(), code), ("ok\n", Some(0)), "{stderr}");
+    assert_eq!(upstream(), "");
+}
+
 #[test]
 fn git_branch_raw_listing_kept_by_the_guard_gains_no_blank_line() {
     // The compact view (`* main` plus a remote-only section) is longer than

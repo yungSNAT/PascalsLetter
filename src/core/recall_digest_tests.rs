@@ -293,6 +293,64 @@ fn test_digest_signal_counts_plurals_not_longer_words() {
     assert!(!digest.contains("10: warningsx"));
 }
 
+/// Real output of Python 3.15.0 raising an `ExceptionGroup` (file path shortened): the
+/// `(2 sub-exceptions)` line is a diagnostic, as are plural panics, tracebacks and assertions.
+#[test]
+fn test_digest_signal_counts_more_plurals() {
+    let traceback = r#"  + Exception Group Traceback (most recent call last):
+  |   File "eg.py", line 4, in <module>
+  |     raise ExceptionGroup("batch", [ValueError("a"), KeyError("b")])
+  | ExceptionGroup: batch (2 sub-exceptions)
+  +-+---------------- 1 ----------------
+    | ValueError: a
+    +---------------- 2 ----------------
+    | KeyError: 'b'
+    +------------------------------------
+"#;
+    let mut body: String = (1..=5).map(|i| format!("step {i}\n")).collect();
+    body.push_str(traceback);
+    body.push_str("2 panics, 3 tracebacks, 4 assertions\n");
+    body.extend((16..=20).map(|i| format!("step {i}\n")));
+    let m = meta(
+        "9999999999999999",
+        "python eg.py",
+        1,
+        false,
+        Some(1),
+        body.len(),
+    );
+    let digest = String::from_utf8(format_digest(&m, body.as_bytes())).unwrap();
+    assert!(
+        digest.contains("... 10 lines omitted (lines 6-15); 6 diagnostic lines:\n"),
+        "{digest}"
+    );
+    assert!(digest.contains(" 9:   | ExceptionGroup: batch (2 sub-exceptions)\n"));
+    assert!(digest.contains("15: 2 panics, 3 tracebacks, 4 assertions\n"));
+}
+
+/// A command that starts with a newline still names its first line, and a 201-character
+/// multi-byte command is clipped by characters, not bytes.
+#[test]
+fn test_digest_header_skips_leading_newline_and_clips_multibyte() {
+    let m = meta("7777777777777777", "\ncargo test", 1, false, None, 4);
+    let digest = String::from_utf8(format_digest(&m, b"ok\n")).unwrap();
+    assert_eq!(
+        digest.lines().next().unwrap(),
+        "[recall 7777777777777777 | cargo test | 1 line | 4 B]"
+    );
+
+    let wide = "é".repeat(201);
+    let m = meta("7777777777777777", &wide, 1, false, None, 4);
+    let digest = String::from_utf8(format_digest(&m, b"ok\n")).unwrap();
+    assert_eq!(
+        digest.lines().next().unwrap(),
+        format!(
+            "[recall 7777777777777777 | {}… | 1 line | 4 B]",
+            "é".repeat(200)
+        )
+    );
+}
+
 #[test]
 fn test_digest_header_labels_original_size_when_truncated() {
     let m = meta("aaaaaaaaaaaaaaaa", "cargo", 1, true, None, 2_000_000);
