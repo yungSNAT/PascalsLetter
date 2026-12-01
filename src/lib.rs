@@ -1989,28 +1989,26 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         core::toml_filter::find_matching_filter(&lookup_cmd)
     };
 
+    let mut cmd = core::utils::resolved_command(&args[0]);
+    cmd.child_args(&args[1..])
+        .stdin(std::process::Stdio::inherit());
     if let Some(filter) = toml_match {
         // TOML match: capture stdout for filtering
-        let result = if filter.filter_stderr {
+        let stderr = if filter.filter_stderr {
             // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
-            core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()) // captured for merging
-                .output()
+            std::process::Stdio::piped()
         } else {
-            core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped()) // capture
-                .stderr(std::process::Stdio::inherit()) // stderr always direct
-                .output()
+            std::process::Stdio::inherit()
         };
+        let result = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .output();
 
         match result {
             Ok(output) => {
-                let exit_code = core::utils::exit_code_from_output(&output, &raw_command);
+                let exit_code =
+                    core::utils::exit_code_from_command(&cmd, &output.status, &raw_command);
                 let stdout_raw = core::utils::decode_process_output(&output.stdout);
                 let stderr_raw = core::utils::decode_process_output(&output.stderr);
 
@@ -2073,9 +2071,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         }
     } else {
         // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
-        let status = core::utils::resolved_command(&args[0])
-            .child_args(&args[1..])
-            .stdin(std::process::Stdio::inherit())
+        let status = cmd
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
             .status();
@@ -2089,7 +2085,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
 
                 core::tracking::record_parse_failure_silent(&tracked_command, &error_message, true);
 
-                Ok(core::utils::exit_code_from_status(&s, &raw_command))
+                Ok(core::utils::exit_code_from_command(&cmd, &s, &raw_command))
             }
             Err(e) => {
                 core::tracking::record_parse_failure_silent(
@@ -3833,7 +3829,9 @@ fn run_cli() -> Result<i32> {
                 };
                 match launch {
                     core::shell::Launch::Ready(mut prepared) => match prepared.status() {
-                        Ok(status) => core::utils::exit_code_from_status(&status, "run"),
+                        Ok(status) => {
+                            core::utils::exit_code_from_command(&prepared, &status, "run")
+                        }
                         Err(error) => {
                             let error = anyhow::Error::new(error)
                                 .context(format!("Failed to execute {description}"));
@@ -3971,8 +3969,9 @@ fn run_cli() -> Result<i32> {
                 }
             }
 
+            let mut bypass_cmd = core::utils::resolved_command(cmd_name.as_ref());
             let mut child = ChildGuard(Some(
-                core::utils::resolved_command(cmd_name.as_ref())
+                bypass_cmd
                     .child_args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -4068,7 +4067,7 @@ fn run_cli() -> Result<i32> {
                 &full_output,
             );
 
-            core::utils::exit_code_from_status(&status, &cmd_name)
+            core::utils::exit_code_from_command(&bypass_cmd, &status, &cmd_name)
         }
 
         Commands::Trust { list, yes } => {
