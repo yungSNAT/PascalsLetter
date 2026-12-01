@@ -365,10 +365,9 @@ fn repo_readme(card_md: &str, full: &str, headline: Option<&str>) -> String {
         "\n## Install\n\n```\nrtk pipeline add github:{full}\n```\n\n\
          rtk shows this pipeline's rules and asks before anything installs, and pins the \
          install to a commit. A pipeline can rewrite the commands your agent runs, filter \
-         and replace what it reads, and send content to any upstream it declares — review \
-         the rules and install only what you trust. RTK does not review or endorse shared \
-         pipelines; the author is responsible for this repo, and you are responsible for \
-         what you install.\n"
+         and replace what it reads, and send content to any upstream it declares. Review \
+         the rules and install only what you trust. The author is responsible for this \
+         repo, and you are responsible for what you install.\n"
     ));
     out.push_str(body);
     out
@@ -524,17 +523,59 @@ fn gh_login() -> Result<String> {
     Ok(login)
 }
 
-fn gh_repo_exists(full: &str) -> bool {
-    gh(&gh_args(&[
-        "api",
-        &format!("repos/{full}"),
-        "--jq",
-        ".name",
-    ]))
-    .is_ok()
+fn repo_exists_with_visibility(full: &str, visibility: &str) -> Result<bool> {
+    let out = std::process::Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{full}"),
+            "--include",
+            "--jq",
+            ".visibility",
+        ])
+        .output()
+        .context("run gh to verify repository visibility")?;
+    let response = String::from_utf8_lossy(&out.stdout);
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/"))
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    if !out.status.success() && status == Some(404) {
+        return Ok(false);
+    }
+    let body = response
+        .split_once("\r\n\r\n")
+        .or_else(|| response.split_once("\n\n"))
+        .map(|(_, body)| body.trim());
+    if !out.status.success() || status != Some(200) {
+        let response = status.map_or_else(
+            || "no HTTP status".to_string(),
+            |code| format!("HTTP {code}"),
+        );
+        anyhow::bail!(
+            "Cannot verify that {full} is {visibility}. The visibility lookup returned {response}."
+        );
+    }
+    let actual = body
+        .filter(|body| matches!(*body, "public" | "private" | "internal"))
+        .with_context(|| format!("Cannot verify that {full} is {visibility}. GitHub returned no recognised visibility."))?;
+    anyhow::ensure!(
+        actual == visibility,
+        "Cannot verify that {full} is {visibility}. GitHub reports {actual} visibility."
+    );
+    Ok(true)
 }
 
-fn try_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<()> {
+fn require_repo_visibility(full: &str, visibility: &str) -> Result<()> {
+    anyhow::ensure!(
+        repo_exists_with_visibility(full, visibility)?,
+        "Cannot verify that {full} is {visibility}. The repository was not found."
+    );
+    Ok(())
+}
+
+fn gh_put_file_args(full: &str, path: &str, content: &str, message: &str) -> Vec<String> {
     let existing_sha = gh(&gh_args(&[
         "api",
         &format!("repos/{full}/contents/{path}"),
@@ -557,14 +598,19 @@ fn try_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<
         args.push("-f".to_string());
         args.push(format!("sha={sha}"));
     }
-    gh(&args)?;
-    Ok(())
+    args
 }
 
 /// Each attempt re-reads the file's current sha, so a PUT whose response was
 /// lost in transit (server applied it, client saw a network error) succeeds
 /// on the retry instead of failing the sha precondition.
-fn gh_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<()> {
+fn gh_put_file(
+    full: &str,
+    visibility: &str,
+    path: &str,
+    content: &str,
+    message: &str,
+) -> Result<()> {
     let mut last: Option<anyhow::Error> = None;
     for attempt in 0..3u32 {
         if attempt > 0 {
@@ -574,8 +620,10 @@ fn gh_put_file(full: &str, path: &str, content: &str, message: &str) -> Result<(
             );
             std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
         }
-        match try_put_file(full, path, content, message) {
-            Ok(()) => return Ok(()),
+        let args = gh_put_file_args(full, path, content, message);
+        require_repo_visibility(full, visibility)?;
+        match gh(&args) {
+            Ok(_) => return Ok(()),
             Err(e) => last = Some(e),
         }
     }
@@ -611,7 +659,7 @@ pub fn run_publish(name: Option<&str>, force: bool) -> Result<i32> {
             );
         }
     }
-    println!("Publish «{}» publicly — where?", card.display);
+    println!("Publish «{}» — where?", card.display);
     println!();
     let choice = select_menu(
         &[
@@ -757,17 +805,23 @@ fn publish_repo(
         }
     }
 
+    let visibility = if private { "private" } else { "public" };
     if !crate::core::pipeline_cmd::gh_available() {
         println!("The `gh` CLI is not available, so rtk cannot create the repo for you.");
         println!("Publish manually:");
         println!(
-            "  1. create a PUBLIC repo named {}",
+            "  1. create a {} repo named {}",
+            visibility.to_ascii_uppercase(),
             repo_slug(&card.display)
         );
         println!(
             "  2. add pipeline.toml (your pipeline file) and README.md (rtk pipeline share --md)"
         );
-        println!("  3. add the repo topic `rtk-pipeline` so `rtk pipeline search` finds it");
+        if private {
+            println!("  3. grant repository access to anyone who should install it");
+        } else {
+            println!("  3. add the repo topic `rtk-pipeline` so `rtk pipeline search` finds it");
+        }
         println!(
             "  4. share: rtk pipeline add github:<you>/{}",
             repo_slug(&card.display)
@@ -816,7 +870,7 @@ fn publish_repo(
     }
 
     let full = format!("{login}/{repo}");
-    let exists = gh_repo_exists(&full);
+    let exists = repo_exists_with_visibility(&full, visibility)?;
     let headline = card.headline();
     let desc = description(&login, &repo, headline.as_deref());
 
@@ -828,7 +882,6 @@ fn publish_repo(
     println!(
         "  - the aggregate percentages from your share card (no commands, no paths, no history)"
     );
-    let visibility = if private { "private" } else { "public" };
     println!();
     println!(
         "Repo:         https://github.com/{full}  ({})",
@@ -854,49 +907,54 @@ fn publish_repo(
         return Ok(1);
     }
 
-    if exists {
-        gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
-    } else {
+    if !exists {
         gh(&gh_args(&[
             "repo",
             "create",
             &repo,
             &format!("--{visibility}"),
-            "--description",
-            &desc,
         ]))
         .context("gh repo create")?;
     }
+    require_repo_visibility(&full, visibility)?;
+    gh(&gh_args(&["repo", "edit", &full, "--description", &desc])).context("gh repo edit")?;
     // The topic is the discovery channel — meaningless on a private repo,
     // where it would only suggest a listing that never happens.
-    if !private
-        && let Err(e) = gh(&gh_args(&[
+    if !private {
+        require_repo_visibility(&full, visibility)?;
+        if let Err(e) = gh(&gh_args(&[
             "repo",
             "edit",
             &full,
             "--add-topic",
             "rtk-pipeline",
-        ]))
-    {
-        eprintln!("rtk: could not add the rtk-pipeline topic (search/leaderboard listing): {e}");
+        ])) {
+            eprintln!(
+                "rtk: could not add the rtk-pipeline topic (search/leaderboard listing): {e}"
+            );
+        }
     }
     let message = if exists {
         "update pipeline"
     } else {
         "publish pipeline"
     };
-    let upload = gh_put_file(&full, "pipeline.toml", &toml_text, message).and_then(|_| {
-        gh_put_file(
-            &full,
-            "README.md",
-            &repo_readme(card_md, &full, headline.as_deref()),
-            message,
-        )
-    });
+    let upload =
+        gh_put_file(&full, visibility, "pipeline.toml", &toml_text, message).and_then(|_| {
+            gh_put_file(
+                &full,
+                visibility,
+                "README.md",
+                &repo_readme(card_md, &full, headline.as_deref()),
+                message,
+            )
+        });
     if let Err(e) = upload {
         eprintln!("rtk: {e:#}");
         eprintln!();
-        eprintln!("The repo exists but its files are incomplete. Re-run when the network is back:");
+        eprintln!(
+            "The repo exists but its files are incomplete. Check the error above and re-run:"
+        );
         eprintln!("  rtk pipeline share publish");
         eprintln!("It finds the same repo and finishes the upload — same link, no duplicate.");
         return Ok(1);
@@ -1076,7 +1134,8 @@ mod tests {
         assert!(readme.starts_with("# rtk pipeline · demo\n"));
         assert!(readme.contains("rtk pipeline add github:alice/rtk-pipeline-demo"));
         assert!(readme.contains("self-reported"));
-        assert!(readme.contains("does not review or endorse"));
+        assert!(readme.contains("Review the rules and install only what you trust."));
+        assert!(readme.contains("you are responsible for what you install."));
         assert!(readme.contains("## What it does"));
     }
 

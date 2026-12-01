@@ -93,6 +93,7 @@ which = "8"
 # Opt-in, not on the hot startup path -- doesn't affect the <10ms budget.
 ratatui = "0.30"
 crossterm = "0.29"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

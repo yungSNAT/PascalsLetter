@@ -536,8 +536,9 @@ fn run_show(
     // so their source order does not affect which one runs.
     let positionals = show_positionals(args);
     // Authoritative blob decision (belt-and-suspenders). `show_route` is the cheap pure
-    // pre-filter: does ANY positional look like `rev:path`? Only then do we probe with
-    // `git cat-file -t` — and we probe EVERY colon positional, not just the first. The
+    // pre-filter: does ANY positional look like it could name a blob (`rev:path`, a bare
+    // hex object id, a `^{blob}`/`^{}` peel)? Only then do we probe with
+    // `git cat-file -t` — and we probe EVERY such positional, not just the first. The
     // cluster-aware `show_positionals` already drops option-value operands (`-S 'url:1'`,
     // the `-G` value in `-wG a:b HEAD:blob`, …), but probing all candidates means that
     // even if the walker ever missed some exotic short-flag cluster, a non-object like
@@ -847,9 +848,37 @@ fn emits_word_diff(tokens: &[Token]) -> bool {
     word_diff
 }
 
-/// `rev:path` names a blob. The caller filters to free positionals first, so a flag's own
-/// value (`--pretty=format:...`) never reaches here.
+/// The shortest object-name abbreviation git resolves (its `MINIMUM_ABBREV`).
+const MIN_ABBREV_LEN: usize = 4;
+
+/// An argument that could name a blob object: `<rev>:<path>`, a bare object ID (full SHA-1 /
+/// SHA-256, or any abbreviation git accepts), or a peel that can land on a blob
+/// (`<rev>^{blob}`, `<rev>^{object}`, `<rev>^{}`). The caller filters to free positionals
+/// first, so a flag's own value (`--pretty=format:...`) never reaches here.
+///
+/// This is a cheap, pure pre-filter: the caller then verifies candidates with
+/// `probe_is_blob` (`git cat-file -t <arg> == "blob"`).
 fn is_blob_show_arg(arg: &str) -> bool {
+    if arg.starts_with('-') {
+        return false;
+    }
+
+    // Peels that can resolve to a blob: `^{blob}` explicitly, `^{object}` (any object,
+    // unpeeled) and `^{}` (a tag peeled to whatever it points at). `^{commit}`,
+    // `^{tree}` and `^{/text}` never name a blob, so they are not candidates.
+    if arg.ends_with("^{blob}") || arg.ends_with("^{object}") || arg.ends_with("^{}") {
+        return true;
+    }
+
+    // Bare hex object ID: full SHA-1/SHA-256 or an abbreviation down to git's minimum of
+    // 4 hex digits (`MINIMUM_ABBREV`). A commit or tree hash, or a hex-looking branch name,
+    // is rejected by the `probe_is_blob` call and falls back to the commit-diff route.
+    if (MIN_ABBREV_LEN..=SHA256_NAME_LEN).contains(&arg.len())
+        && arg.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+
     // Detect `rev:path` style arguments while ignoring flags like `--pretty=format:...`.
     // `:/text` is a commit-message search, not a blob, so it is excluded. `:path` and
     // `:N:path` (index / merge-stage blobs) start with `:` but ARE blobs, so only the
@@ -860,8 +889,7 @@ fn is_blob_show_arg(arg: &str) -> bool {
     // ever appear as pathspecs, so exclude them too. An option value with a colon
     // (`git show -S 'a:b' HEAD`) is handled by `show_positionals`, which skips a
     // flag's operand via git's argument grammar, so it never reaches here as a blob.
-    !arg.starts_with('-')
-        && !arg.starts_with(":/")
+    !arg.starts_with(":/")
         && !arg.starts_with(":(")
         && !arg.starts_with(":!")
         && !arg.starts_with(":^")
@@ -887,7 +915,7 @@ fn show_positionals(args: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// The `git show` positionals that look like `<rev>:<path>` blob objects — the
+/// The `git show` positionals that could name a blob object (see `is_blob_show_arg`) — the
 /// windowing candidates. ALL of them are returned (not just the first) so `run_show`
 /// can `cat-file`-probe every one: a value operand a missed exotic cluster might leave
 /// behind is rejected by the probe, while the real blob elsewhere on the line is found.
@@ -922,7 +950,8 @@ fn has_trailing_pathspec(args: &[String]) -> bool {
 /// Which `git show` handler an invocation routes to.
 #[derive(Debug, PartialEq, Eq)]
 enum ShowRoute {
-    /// A `<rev>:<path>` blob dump → byte-safe decode/window path.
+    /// A blob dump (`<rev>:<path>`, a bare blob id, a peel to a blob) → byte-safe
+    /// decode/window path.
     Blob,
     /// `--stat`/`--numstat`/`--shortstat`/`--pretty`/`--format` with NO blob target
     /// → summary-only passthrough.
@@ -939,7 +968,8 @@ enum ShowRoute {
 /// byte-safe path fixes, so the blob case is checked first.
 ///
 /// This is a cheap, pure PRE-FILTER: a `Blob` result here only means SOME positional
-/// *looks like* `rev:path`. The authoritative blob decision is a `git cat-file -t`
+/// *looks like* it could name a blob (see `is_blob_show_arg`). The authoritative blob
+/// decision is a `git cat-file -t`
 /// probe run by `run_show` (see `probe_is_blob`) on those candidates — the pre-filter
 /// keeps the probe off every other invocation.
 fn show_route(args: &[String]) -> ShowRoute {
@@ -979,8 +1009,9 @@ fn commit_or_stat_route(args: &[String]) -> ShowRoute {
 /// Run with the SAME global args as the command (`git_cmd(global_args)`) so `-C`,
 /// `-c`, `--git-dir`, `--work-tree` resolve the object in the right repo — the same
 /// requirement the recovery hint has. Only called on the path where the arg already
-/// looks like `rev:path` (the `show_route` pre-filter), so the ~1 ms subprocess never
-/// runs on an ordinary commit show.
+/// could name a blob (the `show_route` pre-filter), so the subprocess never runs for a
+/// symbolic commit show (`HEAD`, `main`, `HEAD~1`); a bare hex id pays it, because a hex
+/// id alone cannot say whether it names a commit or a blob.
 fn probe_is_blob(global_args: &[String], arg: &str) -> bool {
     let mut cmd = git_cmd(global_args);
     cmd.args(["cat-file", "-t", arg]);
@@ -3835,6 +3866,14 @@ fn run_pull(args: &[String], verbose: u8, global_args: &[String]) -> Result<i32>
     Ok(0)
 }
 
+/// git takes any unambiguous prefix of a long option (`--form` for `--format`, `--p` for
+/// `--points-at`), so a long option names one of `names` when it is a prefix of one of them. A
+/// prefix git finds ambiguous makes git fail, and rtk passes that failure through. An exact
+/// option name wins over a longer one it prefixes, so callers exclude such names.
+fn names_long_option(name: &str, names: &[&str]) -> bool {
+    !name.is_empty() && names.iter().any(|n| n.starts_with(name))
+}
+
 fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
     // -c/-C/-m/-M/-d/-D are followed by positional branch names, not a "flag value" in the
     // attached/separate-value sense, so they're excluded here. -u IS a genuine value-taking flag
@@ -3842,16 +3881,19 @@ fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
     // included alongside its long form, or `git branch -u origin/main` leaves "origin/main" as
     // an unlinked Positional token instead of -u's linked value.
     match kind {
-        TokenKind::Long => matches!(
+        TokenKind::Long => names_long_option(
             name,
-            "contains"
-                | "format"
-                | "merged"
-                | "no-contains"
-                | "no-merged"
-                | "points-at"
-                | "set-upstream-to"
-                | "sort"
+            &[
+                "contains",
+                "forked",
+                "format",
+                "merged",
+                "no-contains",
+                "no-merged",
+                "points-at",
+                "set-upstream-to",
+                "sort",
+            ],
         )
         .then(ValueSpec::value),
         TokenKind::Short => (name == "u").then(ValueSpec::value),
@@ -3872,35 +3914,48 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     // Detect write operations: delete, rename, copy, upstream tracking
     let has_action_flag = tokens.iter().any(|t| match t.kind {
         TokenKind::Short => matches!(t.text, "C" | "D" | "M" | "c" | "d" | "m" | "u"),
-        TokenKind::Long => matches!(
-            t.text,
-            "edit-description" | "set-upstream-to" | "unset-upstream"
-        ),
+        // The hidden exact `--set-upstream` is not a prefix of `--set-upstream-to`.
+        TokenKind::Long => {
+            t.text != "set-upstream"
+                && names_long_option(
+                    t.text,
+                    &["edit-description", "set-upstream-to", "unset-upstream"],
+                )
+        }
         _ => false,
     });
 
     // Detect flags that produce specific output (not a branch list)
     let has_show_flag = tokens
         .iter()
-        .any(|t| t.kind == TokenKind::Long && t.text == "show-current");
+        .any(|t| t.kind == TokenKind::Long && names_long_option(t.text, &["show-current"]));
 
     // Detect list-mode flags
     let has_list_flag = tokens.iter().any(|t| match t.kind {
-        TokenKind::Short => matches!(t.text, "a" | "r"),
-        TokenKind::Long => matches!(
+        TokenKind::Short => matches!(t.text, "a" | "l" | "r"),
+        TokenKind::Long => names_long_option(
             t.text,
-            "all"
-                | "contains"
-                | "format"
-                | "list"
-                | "merged"
-                | "no-contains"
-                | "no-merged"
-                | "points-at"
-                | "remotes"
-                | "sort"
+            &[
+                "all",
+                "contains",
+                "forked",
+                "format",
+                "list",
+                "merged",
+                "no-contains",
+                "no-merged",
+                "points-at",
+                "remotes",
+                "sort",
+            ],
         ),
         _ => false,
+    });
+
+    // Output whose shape the user chose (`--format`, `--sort`, `--column`) is printed as git
+    // prints it: re-indenting or reordering it would break a script reading it.
+    let keeps_git_layout = tokens.iter().any(|t| {
+        t.kind == TokenKind::Long && names_long_option(t.text, &["column", "format", "sort"])
     });
 
     // Detect positional arguments (not flags) — indicates branch creation. A value consumed by
@@ -3963,15 +4018,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     }
 
     // List mode: show compact branch list
-    let mut cmd = git_cmd(global_args);
-    cmd.arg("branch");
-    if !has_list_flag {
-        cmd.arg("-a");
-    }
-    cmd.arg("--no-color");
-    for arg in args {
-        cmd.arg(arg);
-    }
+    let mut cmd = branch_list_cmd(args, global_args);
 
     let result = exec_capture(&mut cmd).context("Failed to run git branch")?;
 
@@ -3988,9 +4035,20 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         return Ok(result.exit_code);
     }
 
-    let filtered = filter_branch_output(&result.stdout);
-    let filtered = never_worse(&result.stdout, &filtered).to_string();
-    println!("{}", filtered);
+    let filtered = if keeps_git_layout {
+        result.stdout.clone()
+    } else {
+        never_worse(&result.stdout, &filter_branch_output(&result.stdout)).to_string()
+    };
+    // git prints nothing for a repository with no branches yet; neither does rtk.
+    // git's own listing already ends in a newline.
+    if !filtered.is_empty() {
+        if filtered.ends_with('\n') {
+            print!("{filtered}");
+        } else {
+            println!("{filtered}");
+        }
+    }
 
     timer.track(
         &tracked,
@@ -4000,6 +4058,14 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
     );
 
     Ok(0)
+}
+
+/// Plain `git branch` lists local branches only, so `-a` is never added for the user.
+fn branch_list_cmd(args: &[String], global_args: &[String]) -> Command {
+    let mut cmd = git_cmd(global_args);
+    cmd.arg("branch").arg("--no-color");
+    cmd.args(args);
+    cmd
 }
 
 fn filter_branch_output(output: &str) -> String {
@@ -4032,7 +4098,10 @@ fn filter_branch_output(output: &str) -> String {
     }
 
     let mut result = Vec::new();
-    result.push(format!("* {}", current));
+    // An orphan branch before its first commit is not listed: no current line.
+    if !current.is_empty() {
+        result.push(format!("* {}", current));
+    }
 
     if !local.is_empty() {
         for b in &local {
@@ -5666,6 +5735,29 @@ mod tests {
         // A colons-only token is not a blob object.
         assert!(!is_blob_show_arg(":"));
         assert!(!is_blob_show_arg("::"));
+
+        // Bare hex object IDs (40-char SHA-1, 64-char SHA-256, abbreviated 4..=64 hex).
+        assert!(is_blob_show_arg("44624a8bcb26332b298c2078d0f68675aa1ed269"));
+        assert!(is_blob_show_arg(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ));
+        assert!(is_blob_show_arg("44624a8"));
+        // git resolves abbreviations down to 4 hex digits (MINIMUM_ABBREV), any case.
+        assert!(is_blob_show_arg("44624"));
+        assert!(is_blob_show_arg("4462"));
+        assert!(is_blob_show_arg("44624A8"));
+        assert!(!is_blob_show_arg("446")); // below git's minimum abbreviation
+        assert!(!is_blob_show_arg("main"));
+        assert!(!is_blob_show_arg("HEAD~1"));
+
+        // Peels that can land on a blob.
+        assert!(is_blob_show_arg("HEAD^{blob}"));
+        assert!(is_blob_show_arg("v1.0^{blob}"));
+        assert!(is_blob_show_arg("v1.0^{}"));
+        assert!(is_blob_show_arg("44624a8^{object}"));
+        assert!(!is_blob_show_arg("HEAD^{commit}"));
+        assert!(!is_blob_show_arg("HEAD^{tree}"));
+        assert!(!is_blob_show_arg("HEAD^{/fix the bug}"));
     }
 
     /// Helper: build an args slice from string literals.
@@ -5775,6 +5867,18 @@ mod tests {
         assert_eq!(show_route(&show_args(&["HEAD"])), ShowRoute::CommitDiff);
         assert_eq!(
             show_route(&show_args(&["HEAD:src/main.rs"])),
+            ShowRoute::Blob
+        );
+        assert_eq!(
+            show_route(&show_args(&["44624a8bcb26332b298c2078d0f68675aa1ed269"])),
+            ShowRoute::Blob
+        );
+        assert_eq!(show_route(&show_args(&["HEAD^{blob}"])), ShowRoute::Blob);
+        assert_eq!(
+            show_route(&show_args(&[
+                "--stat",
+                "44624a8bcb26332b298c2078d0f68675aa1ed269"
+            ])),
             ShowRoute::Blob
         );
     }
@@ -6001,6 +6105,21 @@ mod tests {
             "a Latin-1 .pck is not valid UTF-8, so it must pass through byte-identically \
              (exact recovery is impossible once transcoded)"
         );
+    }
+
+    #[test]
+    fn branch_list_cmd_does_not_add_all_flag_for_plain_branch() {
+        let cmd = branch_list_cmd(&[], &[]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["branch", "--no-color"]);
+    }
+
+    #[test]
+    fn branch_list_cmd_keeps_the_users_list_flags() {
+        let user = vec!["-a".to_string()];
+        let cmd = branch_list_cmd(&user, &[]);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["branch", "--no-color", "-a"]);
     }
 
     #[test]
