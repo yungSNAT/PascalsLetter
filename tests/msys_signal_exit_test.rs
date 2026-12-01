@@ -25,6 +25,10 @@ fn git_bash() -> Option<std::path::PathBuf> {
         .map(|root| root.join("usr/bin/bash.exe"))
         .find(|path| path.is_file());
     if bash.is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Git for Windows bash.exe not found; CI must run the MSYS signal tests"
+        );
         eprintln!(
             "SKIPPED: Git for Windows bash.exe not found next to git or in %ProgramFiles%/Git"
         );

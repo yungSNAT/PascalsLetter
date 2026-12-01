@@ -202,8 +202,9 @@ pub fn run_passthrough(args: &[OsString], verbose: u8) -> Result<i32> {
 
 ```rust
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
-    let output = resolved_command("mycmd").args(args)
-        .output().context("Failed to run mycmd")?;
+    let mut cmd = resolved_command("mycmd");
+    cmd.args(args);
+    let output = cmd.output().context("Failed to run mycmd")?;
     let exit_code = exit_code_from_command(&cmd, &output.status, "mycmd");
     // ... custom filtering, tracking ...
     Ok(exit_code)
@@ -238,7 +239,7 @@ All module `run()` functions return `Result<i32>` where the `i32` is the underly
 | Execution style | Helper | Signal handling |
 |----------------|--------|-----------------|
 | `cmd.output()` (filtered) | `exit_code_from_command(&cmd, &output.status, "tool")` | 128+signal on Unix; on Windows also decodes `signal << 8` from MSYS/Cygwin executables |
-| `cmd.status()` (passthrough) | `exit_code_from_status(&status, "tool")` | 128+signal on Unix |
+| `cmd.status()` (passthrough) | `exit_code_from_command(&cmd, &status, "tool")` | 128+signal on Unix; on Windows also decodes `signal << 8` from MSYS/Cygwin executables |
 | `run_filtered()` (wrapper) | Automatic — no manual code needed | Built-in |
 
 **When using `run_filtered()`**: exit code handling is fully automatic. The wrapper extracts the exit code, handles signals, and returns `Ok(exit_code)`. Module authors just return the wrapper's result — no exit code logic needed.

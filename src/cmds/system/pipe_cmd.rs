@@ -142,6 +142,9 @@ fn grep_wrapper(input: &str) -> String {
     let mut out = format!("{} matches in {}F:\n\n", total, by_file.len());
     let mut files: Vec<_> = by_file.iter().collect();
     files.sort_by_key(|(f, _)| *f);
+    // Past the rotation budget a new tee file would delete one already hinted.
+    let tee_cap = crate::core::tee::tee_hint_cap().unwrap_or(usize::MAX);
+    let mut teed = 0;
 
     for (idx, (file, matches)) in files.into_iter().enumerate() {
         out.push_str(&format!("[file] {} ({}):\n", file, matches.len()));
@@ -155,8 +158,16 @@ fn grep_wrapper(input: &str) -> String {
                 full_block.push_str(&format!("{}:{}:{}\n", file, line_num, content));
             }
             let slug = pipe_grep_slug(idx, file);
-            match crate::core::tee::force_tee_tail_hint(&full_block, &slug, MAX_PIPE_MATCHES + 1) {
-                Some(hint) => out.push_str(&format!("  +{} {}\n", remaining, hint)),
+            let hint = (teed < tee_cap)
+                .then(|| {
+                    crate::core::tee::force_tee_tail_hint(&full_block, &slug, MAX_PIPE_MATCHES + 1)
+                })
+                .flatten();
+            match hint {
+                Some(hint) => {
+                    teed += 1;
+                    out.push_str(&format!("  +{} {}\n", remaining, hint));
+                }
                 None => out.push_str(&format!("  +{}\n", remaining)),
             }
         }
@@ -862,6 +873,41 @@ Total Test time (real) =   0.01 sec\n";
                 let saved = std::fs::read_to_string(logs[0].path()).expect("read tee log");
                 assert_eq!(saved.lines().count(), 15);
                 assert!(saved.contains("src/cmds/system/pipe_cmd.rs:15:"));
+            });
+        });
+    }
+
+    #[test]
+    fn test_grep_wrapper_caps_tee_hints_at_rotation_budget() {
+        let input: String = ["a.rs", "b.rs", "c.rs"]
+            .iter()
+            .flat_map(|f| (1..=11).map(move |n| format!("{f}:{n}:hit {n}\n")))
+            .collect();
+        let tmp = crate::core::test_isolation::tempdir();
+        let tee_dir = tmp.path().join("tee");
+        crate::core::test_isolation::with_root(tmp.path(), || {
+            let cfg_dir = crate::core::user_dirs::config().expect("test config dir");
+            std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+            std::fs::write(
+                cfg_dir.join("config.toml"),
+                "[retriever]\nmode = \"tee\"\ntee_max_files = 2\n",
+            )
+            .expect("write config.toml");
+
+            crate::core::user_env::with_path("RTK_TEE_DIR", Some(&tee_dir), || {
+                let out = grep_wrapper(&input);
+                assert_eq!(out.matches("[see remaining:").count(), 2, "got:\n{out}");
+                assert!(
+                    out.contains("  +1\n"),
+                    "expected bare +1 past the cap:\n{out}"
+                );
+                let mut saved: Vec<_> = std::fs::read_dir(&tee_dir)
+                    .expect("tee dir created")
+                    .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+                    .collect();
+                saved.sort();
+                assert_eq!(saved.len(), 2, "tee dir exceeds tee_max_files");
+                assert!(saved[0].starts_with("a.rs:1:") && saved[1].starts_with("b.rs:1:"));
             });
         });
     }

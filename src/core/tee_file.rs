@@ -5,6 +5,7 @@ use crate::core::config::Config;
 use crate::core::retriever::RetrieverConfig;
 use crate::core::user_dirs;
 use crate::core::user_env;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,12 +113,12 @@ pub(crate) fn get_tee_dir(cfg: &RetrieverConfig) -> Option<PathBuf> {
     super::user_dirs::data().map(|d| d.join("tee"))
 }
 
-/// Files this process has written. One call may write more than `tee_max_files`
-/// (pipe grep tees one per truncated file); rotation must not delete a file whose
-/// path the same call has already handed out in a hint.
-static WRITTEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+/// Files this process has written. Pipe grep tees up to `tee_max_files` files in
+/// one call, and a same-second or future-dated file from another process can sort
+/// after them; rotation must not delete a file whose path a hint has handed out.
+static WRITTEN: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
 
-fn cleanup_old_files(dir: &Path, max_files: usize, keep: &[PathBuf]) {
+fn cleanup_old_files(dir: &Path, max_files: usize, keep: &BTreeSet<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -216,13 +217,11 @@ fn write_tee_inner(
     // write, and one call can write many files. Never rotate away any output
     // this process's hints name.
     if !protect_call {
-        cleanup_old_files(dir, max_files, std::slice::from_ref(&filepath));
+        cleanup_old_files(dir, max_files, &BTreeSet::from([filepath.clone()]));
         return Some(filepath);
     }
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !written.contains(&filepath) {
-        written.push(filepath.clone());
-    }
+    written.insert(filepath.clone());
     cleanup_old_files(dir, max_files, &written);
     Some(filepath)
 }
@@ -546,14 +545,18 @@ mod tests {
     }
 
     #[test]
-    fn test_one_call_never_rotates_away_its_own_files() {
+    fn test_one_call_keeps_its_files_past_later_sorting_ones() {
         let tmpdir = tempfile::tempdir().unwrap();
-        let paths: Vec<_> = (0..21)
+        for i in 0..20 {
+            fs::write(tmpdir.path().join(format!("9999999999_z{i}.log")), "future").unwrap();
+        }
+        let paths: Vec<_> = (0..20)
             .map(|i| {
                 write_tee_file("x", &format!("a{i}"), tmpdir.path(), 1000, 20).expect("tee file")
             })
             .collect();
         assert!(paths.iter().all(|p| p.exists()));
+        assert_eq!(fs::read_dir(tmpdir.path()).unwrap().count(), 20);
     }
 
     #[test]
@@ -564,7 +567,7 @@ mod tests {
             let filename = format!("{:010}_{}.log", 1000000 + i, "test");
             fs::write(dir.join(&filename), "content").unwrap();
         }
-        cleanup_old_files(dir, 20, &[]);
+        cleanup_old_files(dir, 20, &BTreeSet::new());
         let remaining: Vec<_> = fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).collect();
         assert_eq!(remaining.len(), 20);
         for i in 0..5 {
