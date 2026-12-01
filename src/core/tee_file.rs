@@ -160,6 +160,7 @@ fn write_tee_file(
     write_tee_inner(raw, &filename, dir, max_file_size, max_files, true)
 }
 
+#[cfg(any(feature = "engine", test))]
 pub(crate) fn write_named_tee_file(
     raw: &str,
     filename: &str,
