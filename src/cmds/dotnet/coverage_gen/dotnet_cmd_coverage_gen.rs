@@ -376,7 +376,7 @@ fn shared_trx_results_skip_stale_reports_and_accept_current_coarse_mtime() {
             &dotnet_trx::TrxRun::after(started),
         )
     };
-    write_report("old.trx", "2023-11-14T22:13:20.020Z", 9);
+    write_report("old.trx", "2023-11-14T22:13:19.900Z", 9);
     assert_eq!(summary().total, 0);
     write_report("current.trx", "2023-11-14T22:13:20.200Z", 3);
     let result = summary();

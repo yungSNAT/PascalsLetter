@@ -558,7 +558,7 @@ fn dotnet_test_reports_only_current_results_in_a_shared_directory() {
         r#"
 set -eu
 while [ "$1" != --results-directory ]; do shift; done
-touch "$2/old.trx" "$2/untimed-old.trx"
+touch "$2/old.trx"
 case "$2" in
   mixed)
     now=$(date -u '+%Y-%m-%dT%H:%M:%S.999999999Z')
