@@ -78,7 +78,7 @@ fn mismatched_end_tag_rejects_partial_summary_and_later_times() {
 </TestRun>"#;
 
     assert!(parse_trx_content(trx).is_none());
-    assert!(parse_trx_time_bounds(trx).is_none());
+    assert!(parse_trx_times(trx).is_none());
 }
 
 #[test]
