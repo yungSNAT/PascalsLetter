@@ -11,7 +11,7 @@ const DIGEST_MAX_LINE_CHARS: usize = 200;
 
 static DIGEST_SIGNAL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)(?:(?:error|exception)\b|\b(?:fatal|panic(?:ked)?|fail(?:ed|ure)?|traceback|assert(?:ion)?|warn(?:ing)?)\b)",
+        r"(?i)(?:(?:errors?|exceptions?)\b|\b(?:fatal|panic(?:s|ked)?|fail(?:ed|ures?)?|tracebacks?|assert(?:ions?)?|warn(?:ings?)?)\b)",
     )
     .expect("static digest signal regex")
 });
@@ -57,11 +57,15 @@ fn expand_context(matched: &[bool], context: usize) -> Vec<bool> {
         return include;
     }
     let last = matched.len().saturating_sub(1);
+    let mut filled = 0;
     for (i, &is_match) in matched.iter().enumerate() {
         if is_match {
-            let lo = i.saturating_sub(context);
+            let lo = i.saturating_sub(context).max(filled);
             let hi = i.saturating_add(context).min(last);
-            include[lo..=hi].fill(true);
+            if lo <= hi {
+                include[lo..=hi].fill(true);
+                filled = hi + 1;
+            }
         }
     }
     include
@@ -124,15 +128,28 @@ fn clip_digest_line(raw: &[u8]) -> (String, bool) {
     }
 }
 
+fn header_command(command: &str) -> String {
+    let command = command.trim();
+    let first = command.split(['\r', '\n']).next().unwrap_or_default();
+    let (mut text, clipped) = clip_digest_line(first.as_bytes());
+    if first.len() < command.len() && !clipped {
+        text.push('…');
+    }
+    text
+}
+
 fn digest_header(meta: &DigestMeta<'_>, total_lines: usize) -> String {
     let line_word = if total_lines == 1 { "line" } else { "lines" };
+    // `byte_size` is the original output's; a truncated entry stores less.
+    let size_note = if meta.truncated { " original" } else { "" };
     let mut header = format!(
-        "recall {} | {} | {} {} | {} B",
+        "recall {} | {} | {} {} | {} B{}",
         meta.hash,
-        meta.command,
+        header_command(meta.command),
         total_lines,
         line_word,
         crate::core::utils::format_tokens(meta.byte_size),
+        size_note,
     );
     if let Some(code) = meta.exit_code {
         header.push_str(&format!(" | exit {code}"));
