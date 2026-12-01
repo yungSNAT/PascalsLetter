@@ -1324,7 +1324,7 @@ fn filter_eks_cluster(json_str: &str) -> Option<FilterResult> {
 }
 
 static S3_TRANSFER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(upload|download|delete|copy|move):").unwrap());
+    LazyLock::new(|| Regex::new(r"^(\(dryrun\) )?(upload|download|delete|copy|move):").unwrap());
 
 fn filter_sqs_messages(json_str: &str) -> Option<FilterResult> {
     let v: Value = serde_json::from_str(json_str).ok()?;
@@ -1445,10 +1445,12 @@ fn filter_s3_transfer(output: &str) -> FilterResult {
     let mut copied = 0;
     let mut moved = 0;
     let mut errors = Vec::new();
+    let mut dry_run = false;
 
     for line in &lines {
         if let Some(captures) = S3_TRANSFER_RE.captures(line) {
-            match captures.get(1).map(|m| m.as_str()) {
+            dry_run |= captures.get(1).is_some();
+            match captures.get(2).map(|m| m.as_str()) {
                 Some("upload") => uploaded += 1,
                 Some("download") => downloaded += 1,
                 Some("delete") => deleted += 1,
@@ -1482,7 +1484,8 @@ fn filter_s3_transfer(output: &str) -> FilterResult {
 
     if !summary_parts.is_empty() {
         result_lines.push(format!(
-            "S3 transfer: {}, {} errors",
+            "S3 transfer{}: {}, {} errors",
+            if dry_run { " (dry run)" } else { "" },
             summary_parts.join(", "),
             errors.len()
         ));
@@ -2515,6 +2518,17 @@ upload: file10.txt to s3://bucket/file10.txt
         assert!(result.text.contains("1 copied"));
         assert!(result.text.contains("1 errors"));
         assert!(result.text.contains("error: failed to upload file7.txt"));
+    }
+
+    #[test]
+    fn test_filter_s3_transfer_counts_dryrun_lines() {
+        // `aws s3 sync --dryrun` prefixes every line; a file named failed.txt is not an error.
+        let output: String = ["failed", "a", "b", "c", "d", "e", "f", "g", "h", "i"]
+            .iter()
+            .map(|f| format!("(dryrun) upload: ./{f}.txt to s3://b/{f}.txt\n"))
+            .collect();
+        let result = filter_s3_transfer(&output);
+        assert_eq!(result.text, "S3 transfer (dry run): 10 uploaded, 0 errors");
     }
 
     #[test]
