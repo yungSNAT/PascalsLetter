@@ -71,6 +71,49 @@ fn kubectl_pods_counts_a_crash_looping_running_pod_as_an_issue() {
 }
 
 #[test]
+fn kubectl_pods_counts_a_crash_looping_init_container_as_an_issue() {
+    // kubectl's table shows Init:CrashLoopBackOff for this pod, whose phase is Pending.
+    let json = serde_json::json!({"items": [{
+        "metadata": {"namespace": "ns", "name": "db"},
+        "status": {
+            "phase": "Pending",
+            "initContainerStatuses": [
+                {"restartCount": 4, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+            ],
+            "containerStatuses": [
+                {"restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}
+            ]
+        }
+    }]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "1 pods: 1 [x], 4 restarts\n[warn] Issues:\n  ns/db CrashLoopBackOff\n"
+    );
+}
+
+#[test]
+fn kubectl_pods_counts_an_oom_killed_or_non_zero_exit_as_an_issue() {
+    let pod = |name: &str, terminated: Value| {
+        serde_json::json!({
+            "metadata": {"namespace": "ns", "name": name},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"restartCount": 1, "state": {"terminated": terminated}}]
+            }
+        })
+    };
+    let json = serde_json::json!({"items": [
+        pod("oom", serde_json::json!({"exitCode": 137, "reason": "OOMKilled"})),
+        pod("killed", serde_json::json!({"exitCode": 137})),
+        pod("done", serde_json::json!({"exitCode": 0, "reason": "Completed"}))
+    ]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "3 pods: 1 running, 2 [x], 3 restarts\n[warn] Issues:\n  ns/oom OOMKilled\n  ns/killed exit 137\n"
+    );
+}
+
+#[test]
 fn kubectl_pods_counts_a_running_pod_whose_container_just_crashed_as_an_issue() {
     // Between the crash and the back-off kubectl's table shows Error for this pod.
     let json = serde_json::json!({"items": [{
