@@ -166,7 +166,7 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
         if (lower.contains("skipped") || lower.contains("ignored"))
             && let Some(n) = extract_number(&lower, "skipped").or(extract_number(&lower, "ignored"))
         {
-            skipped = n;
+            skipped = skipped.max(n);
         }
     }
 
@@ -334,16 +334,17 @@ fn summarize_generic(output: &str, result: &mut Vec<String>) {
 }
 
 /// `<count> <word>` for each word `summarize_tests` counts, compiled once rather than per line.
+/// `\b` keeps the digits ending a name such as `test_0` from reading as a count.
 static COUNT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d+)\s*(passed|failed|skipped|ignored)").unwrap());
+    LazyLock::new(|| Regex::new(r"\b([0-9]+)\s*(passed|failed|skipped|ignored)").unwrap());
 
 /// The count before the first `after` in `text`; `after` is one of `COUNT_RE`'s words.
+/// A count too large for `usize` saturates rather than vanishing.
 fn extract_number(text: &str, after: &str) -> Option<usize> {
     COUNT_RE
         .captures_iter(text)
         .find(|c| &c[2] == after)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse().ok())
+        .map(|c| c[1].parse().unwrap_or(usize::MAX))
 }
 
 #[cfg(test)]
@@ -359,6 +360,41 @@ mod tests {
         assert_eq!(extract_number(line, "ignored"), None);
         assert_eq!(extract_number("2 passed", "passed"), Some(2));
         assert_eq!(extract_number("1failed 7passed", "passed"), Some(7));
+    }
+
+    #[test]
+    fn summarize_tests_saturates_a_count_too_large_for_usize() {
+        let mut result = Vec::new();
+        summarize_tests("99999999999999999999 failed", &mut result);
+        assert!(
+            result.contains(&format!("   [FAIL] {} failed", usize::MAX)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_lists_a_failed_test_whose_name_ends_in_a_digit() {
+        assert_eq!(extract_number("test_0 failed", "failed"), None);
+        let mut result = Vec::new();
+        summarize_tests("test_0 failed", &mut result);
+        assert!(
+            result.contains(&"   • test_0 failed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_keeps_a_skip_count_that_a_later_zero_follows() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: ok. 3 passed; 0 failed; 2 ignored\n\
+             test result: ok. 5 passed; 0 failed; 0 ignored",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   skip 2 skipped".to_string()),
+            "{result:?}"
+        );
     }
 
     #[test]
