@@ -94,7 +94,7 @@ pub(crate) fn filter_phpunit_output(output: &str) -> String {
 
     if failures.is_empty() {
         let counts = parse_counts(output);
-        if counts.failures + counts.errors > 0 {
+        if counts.failures > 0 || counts.errors > 0 {
             return build_phpunit_summary(output, &failures);
         }
         if counts.tests > 0 {
@@ -199,8 +199,10 @@ fn parse_counts(output: &str) -> Counts {
             match key {
                 "Tests:" => counts.tests = val,
                 "Assertions:" => counts.assertions = val,
-                k if k.starts_with("Failures") => counts.failures += val,
-                k if k.starts_with("Errors") => counts.errors += val,
+                k if k.starts_with("Failures") => {
+                    counts.failures = counts.failures.saturating_add(val)
+                }
+                k if k.starts_with("Errors") => counts.errors = counts.errors.saturating_add(val),
                 k if k.starts_with("Skipped") => counts.skipped = val,
                 _ => {}
             }
@@ -452,6 +454,30 @@ Tests: 1, Assertions: 0, Errors: 1."#;
         assert!(
             result.starts_with(&format!("PHPUnit: {max} tests, 0 assertions, 1 failures\n")),
             "got: {result}"
+        );
+    }
+
+    #[test]
+    fn test_phpunit_footer_whose_failures_and_errors_overflow_a_sum_keeps_both() {
+        let max = usize::MAX;
+        let result = filter_phpunit_output(&format!(
+            "FAILURES!\nTests: 3, Assertions: 5, Failures: {max}, Errors: 1.\n"
+        ));
+        assert_eq!(
+            result,
+            format!("PHPUnit: 3 tests, 5 assertions, {max} failures, 1 errors")
+        );
+    }
+
+    #[test]
+    fn test_phpunit_footers_whose_failures_overflow_saturate() {
+        let max = usize::MAX;
+        let result = filter_phpunit_output(&format!(
+            "Tests: 3, Assertions: 5, Failures: {max}.\nTests: 3, Assertions: 5, Failures: 1.\n"
+        ));
+        assert_eq!(
+            result,
+            format!("PHPUnit: 3 tests, 5 assertions, {max} failures")
         );
     }
 }
