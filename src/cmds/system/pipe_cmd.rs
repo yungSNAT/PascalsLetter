@@ -142,9 +142,6 @@ fn grep_wrapper(input: &str) -> String {
     let mut out = format!("{} matches in {}F:\n\n", total, by_file.len());
     let mut files: Vec<_> = by_file.iter().collect();
     files.sort_by_key(|(f, _)| *f);
-    // Past the rotation budget a new tee file would delete one already hinted.
-    let tee_cap = crate::core::tee::tee_hint_cap().unwrap_or(usize::MAX);
-    let mut teed = 0;
 
     for (idx, (file, matches)) in files.into_iter().enumerate() {
         out.push_str(&format!("[file] {} ({}):\n", file, matches.len()));
@@ -158,16 +155,9 @@ fn grep_wrapper(input: &str) -> String {
                 full_block.push_str(&format!("{}:{}:{}\n", file, line_num, content));
             }
             let slug = pipe_grep_slug(idx, file);
-            let hint = (teed < tee_cap)
-                .then(|| {
-                    crate::core::tee::force_tee_tail_hint(&full_block, &slug, MAX_PIPE_MATCHES + 1)
-                })
-                .flatten();
-            match hint {
-                Some(hint) => {
-                    teed += 1;
-                    out.push_str(&format!("  +{} {}\n", remaining, hint));
-                }
+            // Past the rotation budget the tee writer refuses, so the file gets a bare +N.
+            match crate::core::tee::force_tee_tail_hint(&full_block, &slug, MAX_PIPE_MATCHES + 1) {
+                Some(hint) => out.push_str(&format!("  +{} {}\n", remaining, hint)),
                 None => out.push_str(&format!("  +{}\n", remaining)),
             }
         }

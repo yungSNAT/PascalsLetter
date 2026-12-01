@@ -86,15 +86,6 @@ pub fn force_tee_hint(content: &str, command_slug: &str) -> Option<String> {
     }
 }
 
-/// How many tee files one call may hand out before rotation would delete its
-/// earlier ones: `tee_max_files` in tee mode, `None` (no cap) otherwise.
-pub fn tee_hint_cap() -> Option<usize> {
-    match active()? {
-        (RecoveryMode::Tee, cfg) => Some(cfg.tee_max_files),
-        _ => None,
-    }
-}
-
 pub fn force_tee_tail_hint(
     content: &str,
     command_slug: &str,

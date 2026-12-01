@@ -172,8 +172,8 @@ pub(crate) fn write_named_tee_file(
     write_tee_inner(raw, filename, dir, max_file_size, max_files, false)
 }
 
-/// `protect_call` spares every file this process has written from rotation, for
-/// callers whose single call can hand out more hints than `max_files`.
+/// `protect_call` spares every file this process has written from rotation and
+/// refuses a new file once this process has written `max_files` in `dir`.
 fn write_tee_inner(
     raw: &str,
     filename: &str,
@@ -203,6 +203,15 @@ fn write_tee_inner(
     };
     create_tee_dir(dir)?;
     let filepath = dir.join(filename);
+    let mut written = protect_call.then(|| WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+    // Protect at most `max_files` files a folder, so rotation can always hold the
+    // folder to `max_files`; past that the caller prints its hint without a path.
+    if let Some(w) = &written
+        && !w.contains(&filepath)
+        && w.iter().filter(|p| p.parent() == Some(dir)).count() >= max_files
+    {
+        return None;
+    }
     let mut file = crate::core::utils::open_private(
         std::fs::OpenOptions::new()
             .write(true)
@@ -216,13 +225,13 @@ fn write_tee_inner(
     // A same-second slug or future-dated legacy filename can sort after this
     // write, and one call can write many files. Never rotate away any output
     // this process's hints name.
-    if !protect_call {
-        cleanup_old_files(dir, max_files, &BTreeSet::from([filepath.clone()]));
-        return Some(filepath);
+    match written.as_mut() {
+        None => cleanup_old_files(dir, max_files, &BTreeSet::from([filepath.clone()])),
+        Some(w) => {
+            w.insert(filepath.clone());
+            cleanup_old_files(dir, max_files, w);
+        }
     }
-    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    written.insert(filepath.clone());
-    cleanup_old_files(dir, max_files, &written);
     Some(filepath)
 }
 
@@ -557,6 +566,17 @@ mod tests {
             .collect();
         assert!(paths.iter().all(|p| p.exists()));
         assert_eq!(fs::read_dir(tmpdir.path()).unwrap().count(), 20);
+    }
+
+    #[test]
+    fn test_successive_calls_stay_within_max_files_and_keep_hinted_files() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        fs::write(tmpdir.path().join("9999999999_z.log"), "future").unwrap();
+        let first = write_tee_file("x", "call1", tmpdir.path(), 1000, 2).expect("tee file");
+        let second = write_tee_file("x", "call2", tmpdir.path(), 1000, 2).expect("tee file");
+        assert_eq!(write_tee_file("x", "call3", tmpdir.path(), 1000, 2), None);
+        assert!(first.exists() && second.exists());
+        assert_eq!(fs::read_dir(tmpdir.path()).unwrap().count(), 2);
     }
 
     #[test]
