@@ -214,55 +214,9 @@ impl TrxRun {
                             .directories
                             .iter()
                             .any(|dir| canonical.starts_with(dir)))
-                    || (recorded == Some(true) && self.links_predate_launch(path))
+                    || (recorded == Some(true) && path_has_no_links(path))
             }
         }
-    }
-
-    // A recorded time alone cannot establish freshness through a link added
-    // during the run. Check redirect targets as well as the original path.
-    fn links_predate_launch(&self, path: &Path) -> bool {
-        let Ok(mut path) = std::path::absolute(path) else {
-            return false;
-        };
-        // Bound the retry if a link changes while resolving the report.
-        for _ in 0..64 {
-            let ancestors: Vec<_> = path.ancestors().collect();
-            let mut redirect = None;
-            for entry in ancestors.into_iter().rev() {
-                let Ok(metadata) = fs::symlink_metadata(entry) else {
-                    return false;
-                };
-                if !metadata.is_symlink() {
-                    continue;
-                }
-                let link_time = [metadata.created(), metadata.modified()]
-                    .into_iter()
-                    .flatten()
-                    .max();
-                if link_time.is_none_or(|time| time >= self.started_at) {
-                    return false;
-                }
-                let (Some(parent), Ok(target), Ok(suffix)) = (
-                    entry.parent(),
-                    fs::read_link(entry),
-                    path.strip_prefix(entry),
-                ) else {
-                    return false;
-                };
-                let mut target = parent.join(target);
-                if !suffix.as_os_str().is_empty() {
-                    target.push(suffix);
-                }
-                redirect = Some(target);
-                break;
-            }
-            let Some(target) = redirect else {
-                return true;
-            };
-            path = target;
-        }
-        false
     }
 
     #[cfg(test)]
@@ -294,6 +248,15 @@ fn snapshot_directory(dir: &Path) -> Option<PathBuf> {
     absolute.ancestors().skip(1).find_map(|ancestor| {
         let parent = fs::canonicalize(ancestor).ok()?;
         Some(parent.join(absolute.strip_prefix(ancestor).ok()?))
+    })
+}
+
+// Timestamp-only evidence requires a direct path. A link can redirect to a
+// report from an earlier run even when its own timestamps predate launch.
+fn path_has_no_links(path: &Path) -> bool {
+    std::path::absolute(path).is_ok_and(|path| {
+        path.ancestors()
+            .all(|entry| fs::symlink_metadata(entry).is_ok_and(|metadata| !metadata.is_symlink()))
     })
 }
 
@@ -668,33 +631,38 @@ mod tests {
         let future = Timestamp::try_from(SystemTime::now() + Duration::from_secs(60)).unwrap();
         fs::write(&report, timed_report(&future.to_string())).unwrap();
         std::os::unix::fs::symlink(&missing_target, &watched).unwrap();
-        let run = TrxRun::start([watched.as_path()]);
+        let mut run = TrxRun::start([watched.as_path()]);
         set_mtime(&report, run.started_at - Duration::from_secs(2));
         std::os::unix::fs::symlink(&separate, &missing_target).unwrap();
+        // Inode timestamps can lag the wall clock used to record launch.
+        let metadata = fs::symlink_metadata(&missing_target).unwrap();
+        run.started_at = [metadata.created(), metadata.modified()]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap()
+            + Duration::from_nanos(1);
 
         assert!(run.parse_file(&watched.join("old.trx")).is_none());
     }
 
     #[cfg(unix)]
     #[test]
-    fn trx_accepts_a_current_report_through_a_link_from_just_before_launch() {
+    fn trx_accepts_a_current_report_through_a_watched_directory_alias() {
         let dir = crate::core::test_isolation::tempdir();
-        let report = dir.path().join("report.trx");
-        let alias = dir.path().join("alias.trx");
-        fs::write(&report, "").unwrap();
-        std::os::unix::fs::symlink(&report, &alias).unwrap();
-        let metadata = fs::symlink_metadata(&alias).unwrap();
-        let link_time = [metadata.created(), metadata.modified()]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap();
-        let run = TrxRun::after(link_time + Duration::from_nanos(1));
-        let started = Timestamp::try_from(link_time + Duration::from_secs(1)).unwrap();
-        fs::write(&report, timed_report(&started.to_string())).unwrap();
-        set_mtime(&report, link_time - Duration::from_secs(2));
+        let results = dir.path().join("results");
+        let alias = dir.path().join("TestResults");
+        fs::create_dir(&results).unwrap();
+        std::os::unix::fs::symlink(&results, &alias).unwrap();
+        let run = TrxRun::start([alias.as_path()]);
+        let report = results.join("current.trx");
+        fs::write(&report, UNTIMED_TRX).unwrap();
+        set_mtime(&report, run.started_at - Duration::from_secs(2));
 
-        assert_eq!(run.parse_file(&alias).unwrap().passed, 3);
+        assert_eq!(
+            run.parse_file(&alias.join("current.trx")).unwrap().passed,
+            1
+        );
     }
 
     #[cfg(unix)]
