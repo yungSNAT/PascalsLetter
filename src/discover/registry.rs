@@ -104,22 +104,28 @@ static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
 static PNPM_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:-r|--recursive|-w|--workspace-root|--filter(?:=\S+|\s+\S+)|-F(?:=\S+|\s+\S+))\s+)+").unwrap()
 });
-// Issue #1362: each capture expects a SINGLE file argument (`\S+$`). Multi-file
+/// One operand: a single- or double-quoted word (which may hold spaces) or one
+/// unquoted token. `is_single_file_operand` decides whether it is safe.
+const OPERAND: &str = r#"('[^']*'|"[^"]*"|\S+)"#;
+// Issue #1362: each capture expects a SINGLE file argument (`OPERAND$`). Multi-file
 // invocations like `head -3 a b c` fail to match so the segment is passed through
 // to the native `head`/`tail` binary — which already handles multi-file with
 // `==> name <==` banners that a single `rtk read` window cannot reproduce.
-static HEAD_N: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^head\s+-(\d+)\s+(\S+)$").unwrap());
+static HEAD_N: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+-(\d+)[ \t]+{OPERAND}$")).unwrap());
 static HEAD_LINES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^head\s+--lines=(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+--lines=(\d+)[ \t]+{OPERAND}$")).unwrap());
 // `-n N` and `--lines N` are the spellings `tail` already accepted below; `head`
 // silently fell through to no rewrite at all without them.
 static HEAD_N_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^head\s+-n\s+(\d+)\s+(\S+)$").unwrap());
-static HEAD_LINES_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^head\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+-n[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap());
+static HEAD_LINES_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^head[ \t]+--lines[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap()
+});
 // Bare `head FILE` means ten lines, not the whole file. Restricted to a single
 // operand: multi-file and optioned forms stay with the native binary.
-static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^head\s+(\S+)$").unwrap());
+static HEAD_BARE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+{OPERAND}$")).unwrap());
 
 /// Re-attach a trailing redirect to a rewritten head/tail command.
 ///
@@ -156,25 +162,45 @@ fn join_redirect_suffix(rewritten: &str, redirect_suffix: &str) -> String {
 /// and the operand is passed through unchanged. Unicode alphanumerics stay
 /// eligible so non-ASCII filenames still route.
 ///
-/// The cost is deliberate: a quoted literal like `'literal*.txt'` also stays
-/// native even though the quoting would prevent expansion. Losing a rewrite is
-/// recoverable; changing what the user's command does is not.
+/// A whole-word quoted operand is accepted when its body cannot expand or
+/// escape: no `$`, backtick, `!` or backslash (fish reads `\'` inside single
+/// quotes), and no leading `-`. A backslash inside an unquoted token only
+/// escapes the next character (`C:\a.txt`), so it is kept except first, where
+/// `\--help` hides an option, and last, where it would escape the space before
+/// the flags this rewrite appends. The operand is passed through unchanged, so
+/// the shell gives `rtk read` the same word it would have given `head`. Losing a
+/// rewrite is recoverable; changing what the user's command does is not.
 fn is_single_file_operand(operand: &str) -> bool {
-    if operand.is_empty() || operand.starts_with('-') {
+    for quote in ['\'', '"'] {
+        if let Some(body) = operand
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return !body.is_empty()
+                && !body.starts_with('-')
+                && !body.contains(['\'', '"', '\\', '$', '`', '!']);
+        }
+    }
+    if operand.is_empty() || operand.starts_with(['-', '\\']) || operand.ends_with('\\') {
         return false;
     }
     operand.chars().all(|c| {
         c.is_alphanumeric()
-            || matches!(c, '.' | '_' | '/' | '-' | '~' | '+' | '@' | ':' | ',' | '=')
+            || matches!(
+                c,
+                '.' | '_' | '/' | '-' | '~' | '+' | '@' | ':' | ',' | '=' | '\\'
+            )
     })
 }
-static TAIL_N: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^tail\s+-(\d+)\s+(\S+)$").unwrap());
+static TAIL_N: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+-(\d+)[ \t]+{OPERAND}$")).unwrap());
 static TAIL_N_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^tail\s+-n\s+(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+-n[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap());
 static TAIL_LINES_EQ: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^tail\s+--lines=(\d+)\s+(\S+)$").unwrap());
-static TAIL_LINES_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^tail\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+--lines=(\d+)[ \t]+{OPERAND}$")).unwrap());
+static TAIL_LINES_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^tail[ \t]+--lines[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap()
+});
 
 #[derive(Debug, Clone, Copy)]
 struct GolangciRunParts<'a> {
@@ -5527,6 +5553,70 @@ mod tests {
                 rewrite_command_no_prefixes(cmd, &[]),
                 Some(want.into()),
                 "must still rewrite: {}",
+                cmd
+            );
+        }
+    }
+
+    /// A quoted operand is one literal word when its body holds no expansion or
+    /// escape, and a backslash inside a path only escapes the next character, so
+    /// both reach `rtk read` as the same single file `head` would have read.
+    #[test]
+    fn test_rewrite_head_tail_quoted_and_backslash_paths() {
+        for (cmd, want) in [
+            (
+                "head -5 \"My Folder/a.txt\"",
+                "rtk read \"My Folder/a.txt\" --head-lines 5",
+            ),
+            (
+                "head -n 5 'My Folder/a.txt'",
+                "rtk read 'My Folder/a.txt' --head-lines 5",
+            ),
+            ("head 'a b.txt'", "rtk read 'a b.txt' --head-lines 10"),
+            (
+                "tail -n 3 \"logs/build 1.log\"",
+                "rtk read \"logs/build 1.log\" --tail-lines 3",
+            ),
+            ("head -5 C:\\a.txt", "rtk read C:\\a.txt --head-lines 5"),
+            (
+                "tail --lines=2 C:\\logs\\b.txt",
+                "rtk read C:\\logs\\b.txt --tail-lines 2",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(want.into()),
+                "must rewrite: {}",
+                cmd
+            );
+        }
+    }
+
+    /// Quoting that still expands, escapes or splits stays native.
+    #[test]
+    fn test_rewrite_head_tail_unsafe_quoting_stays_native() {
+        for cmd in [
+            "head -5 \"$HOME/a.txt\"",
+            "head -5 \"a`x`.txt\"",
+            "head -5 \"a\\\"b.txt\"",
+            "head -5 'a\"b.txt'",
+            "tail -n 2 \"a!b.txt\"",
+            "head -5 'a\\b.txt'",
+            "head -5 ''",
+            "head -5 \"\"",
+            "head -5 'a.txt'b",
+            "head -5 'a' 'b'",
+            "head -5 \"a b\" c",
+            "head -5 a\\",
+            "tail -n 2 \\a.txt",
+            "tail -n 2 '-n'",
+            "head -5\ra.txt",
+            "tail -n 2\ra.txt",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "must stay native: {}",
                 cmd
             );
         }
