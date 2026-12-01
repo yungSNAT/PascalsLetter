@@ -128,18 +128,13 @@ impl TrxRun {
     pub(super) fn start<'a>(directories: impl IntoIterator<Item = &'a Path>) -> Self {
         let mut run = Self::after(SystemTime::now());
         for dir in directories.into_iter().filter_map(snapshot_directory) {
-            let reports = walkdir::WalkDir::new(&dir)
-                .min_depth(1)
-                .into_iter()
-                .flatten()
-                .filter(|entry| is_trx(entry.path()))
-                .filter_map(|entry| {
-                    let canonical = fs::canonicalize(entry.path()).ok()?;
-                    fs::metadata(&canonical)
-                        .ok()
-                        .filter(fs::Metadata::is_file)
-                        .map(|metadata| (canonical, metadata))
-                });
+            let reports = trx_paths(&dir).filter_map(|path| {
+                let canonical = fs::canonicalize(path).ok()?;
+                fs::metadata(&canonical)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map(|metadata| (canonical, metadata))
+            });
             for (canonical, metadata) in reports {
                 let stamp = run
                     .previous
@@ -232,7 +227,7 @@ impl TrxRun {
     }
 
     pub(super) fn latest_in_dir(&self, dir: &Path) -> Option<TestSummary> {
-        trx_paths(dir)?
+        trx_paths(dir)
             .filter_map(|path| read_trx_report(&path, Some(self)))
             .max_by_key(|report| report.modified)
             .map(|report| report.summary)
@@ -282,14 +277,13 @@ fn is_trx(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("trx"))
 }
 
-fn trx_paths(dir: &Path) -> Option<impl Iterator<Item = PathBuf>> {
-    Some(
-        fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| is_trx(path)),
-    )
+fn trx_paths(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .min_depth(1)
+        .into_iter()
+        .flatten()
+        .filter(|entry| is_trx(entry.path()))
+        .map(walkdir::DirEntry::into_path)
 }
 
 struct TrxReport {
@@ -334,7 +328,7 @@ pub(super) fn parse_trx_files_in_dir(dir: &Path, run: Option<&TrxRun>) -> Option
     let mut merged = None;
     let mut min_start: Option<Timestamp> = None;
     let mut max_finish: Option<Timestamp> = None;
-    for report in distinct_reports(trx_paths(dir)?, run) {
+    for report in distinct_reports(trx_paths(dir), run) {
         if let Some((start, finish)) = report.bounds {
             min_start = Some(min_start.map_or(start, |prev| prev.min(start)));
             max_finish = Some(max_finish.map_or(finish, |prev| prev.max(finish)));
@@ -569,6 +563,13 @@ mod tests {
         fs::write(&current, UNTIMED_TRX).unwrap();
         set_mtime(&current, run.started_at - Duration::from_secs(2));
         assert_eq!(run.parse_file(&current).unwrap().passed, 1);
+        assert_eq!(
+            parse_trx_files_in_dir(root.path(), Some(&run))
+                .expect("nested report is discovered without a reported path")
+                .passed,
+            1
+        );
+        assert_eq!(run.latest_in_dir(root.path()).unwrap().passed, 1);
     }
 
     #[test]
