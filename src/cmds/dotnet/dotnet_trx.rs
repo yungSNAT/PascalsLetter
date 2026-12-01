@@ -133,14 +133,14 @@ impl TrxRun {
                 .into_iter()
                 .flatten()
                 .filter(|entry| is_trx(entry.path()))
-                .filter_map(|entry| fs::canonicalize(entry.path()).ok());
-            for canonical in reports {
-                let Ok(metadata) = fs::metadata(&canonical) else {
-                    continue;
-                };
-                if !metadata.is_file() {
-                    continue;
-                }
+                .filter_map(|entry| {
+                    let canonical = fs::canonicalize(entry.path()).ok()?;
+                    fs::metadata(&canonical)
+                        .ok()
+                        .filter(fs::Metadata::is_file)
+                        .map(|metadata| (canonical, metadata))
+                });
+            for (canonical, metadata) in reports {
                 let stamp = run
                     .previous
                     .entry(canonical.clone())
@@ -552,7 +552,9 @@ mod tests {
         let report = directory.path().join("example.trx");
         fs::write(&report, UNTIMED_TRX).unwrap();
         let run = TrxRun::start([directory.path()]);
+        let metadata = fs::metadata(&report).unwrap();
         fs::remove_file(&report).unwrap();
+        assert!(!run.current(&report, &metadata, UNTIMED_TRX, None));
         assert!(run.parse_file(&report).is_none());
     }
 
@@ -859,6 +861,17 @@ mod tests {
     }
 
     #[test]
+    fn trx_freshness_rejects_a_launch_outside_the_timestamp_range() {
+        let start = Timestamp::MAX;
+        let started_at = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(u64::try_from(start.as_second()).unwrap() + 1);
+        assert_eq!(
+            TrxRun::after(started_at).start_is_current(start),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn trx_start_in_the_launch_second_uses_snapshot_freshness() {
         let dir = crate::core::test_isolation::tempdir();
         let report = dir.path().join("report.trx");
@@ -906,6 +919,15 @@ mod tests {
             r#"<TestRun><Times start="2026-02-21T12:57:27Z"/><Counters total="1" passed="1"/></TestRun>"#,
         )
         .expect("valid TRX with an incomplete time range");
+        assert_eq!((summary.total, summary.passed), (1, 1));
+        assert!(summary.duration_text.is_none());
+    }
+
+    #[test]
+    fn test_parse_trx_content_keeps_counts_with_an_invalid_finish_time() {
+        let trx = r#"<TestRun><Times start="2026-02-21T12:57:27Z" finish="invalid"/><Counters total="1" passed="1"/></TestRun>"#;
+        assert!(parse_trx_times(trx).is_none());
+        let summary = parse_trx_content(trx).expect("valid counters");
         assert_eq!((summary.total, summary.passed), (1, 1));
         assert!(summary.duration_text.is_none());
     }
@@ -1078,9 +1100,10 @@ mod tests {
     fn test_report_discovery_ignores_a_directory_with_a_trx_extension() {
         let parent = crate::core::test_isolation::tempdir();
         let report = parent.path().join("directory.trx");
-        let run = TrxRun::start([parent.path()]);
         fs::create_dir(&report).unwrap();
+        let run = TrxRun::start([parent.path()]);
 
+        assert!(run.previous.is_empty());
         assert!(run.parse_file(&report).is_none());
         assert!(run.latest_in_dir(parent.path()).is_none());
     }
