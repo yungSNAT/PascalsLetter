@@ -154,23 +154,35 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteKind {
+    Single,
+    Double,
+    AnsiC,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HeredocKind {
     Top,
     CommandSub { paren_depth: usize },
     Backtick { in_double: bool },
     Arith { paren_depth: usize },
+    ParamBrace,
 }
 
-#[derive(Clone, Copy)]
 struct HeredocFrame {
     kind: HeredocKind,
-    quote: Option<u8>,
+    quote: Option<QuoteKind>,
+    pending: Vec<(String, bool)>,
 }
 
-struct HeredocScanState {
-    frames: Vec<HeredocFrame>,
-    pending: Vec<(String, bool)>,
-    header_continued: bool,
+impl HeredocFrame {
+    fn new(kind: HeredocKind) -> Self {
+        Self {
+            kind,
+            quote: None,
+            pending: Vec::new(),
+        }
+    }
 }
 
 fn is_shell_boundary(b: u8) -> bool {
@@ -181,12 +193,49 @@ fn step_char(s: &str, i: usize) -> usize {
     i + s[i..].chars().next().expect("valid index").len_utf8()
 }
 
+fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'\n') {
+        i += 2;
+    }
+    i
+}
+
+fn step_back_continuations(bytes: &[u8], mut pos: usize, floor: usize) -> usize {
+    while pos >= floor + 2 && bytes[pos - 1] == b'\n' && bytes[pos - 2] == b'\\' {
+        let mut slashes = 0usize;
+        while pos >= floor + 2 + slashes && bytes[pos - 2 - slashes] == b'\\' {
+            slashes += 1;
+        }
+        if slashes % 2 == 1 {
+            pos -= 2;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
 fn optional_fd_start(bytes: &[u8], op: usize, copied: usize) -> usize {
     let mut fd = op;
-    while fd > copied && bytes[fd - 1].is_ascii_digit() {
-        fd -= 1;
+    let mut saw_digit = false;
+    loop {
+        let prev = step_back_continuations(bytes, fd, copied);
+        if prev > copied && bytes[prev - 1].is_ascii_digit() {
+            fd = prev - 1;
+            saw_digit = true;
+        } else {
+            fd = prev;
+            break;
+        }
     }
-    if fd < op && (fd == 0 || is_shell_boundary(bytes[fd - 1])) {
+    if !saw_digit {
+        return op;
+    }
+    if fd == 0 {
+        return 0;
+    }
+    let before = step_back_continuations(bytes, fd, 0);
+    if before == 0 || is_shell_boundary(bytes[before - 1]) {
         fd
     } else {
         op
@@ -197,41 +246,319 @@ fn push_substitution(
     bytes: &[u8],
     i: usize,
     in_double: bool,
-    allow_bare_arith: bool,
+    allow_bare: bool,
     word_start: bool,
     frames: &mut Vec<HeredocFrame>,
 ) -> Option<usize> {
     if bytes[i..].starts_with(b"$((") {
-        frames.push(HeredocFrame {
-            kind: HeredocKind::Arith { paren_depth: 2 },
-            quote: None,
-        });
+        frames.push(HeredocFrame::new(HeredocKind::Arith { paren_depth: 2 }));
         return Some(3);
     }
-    if bytes[i..].starts_with(b"$(")
-        || (allow_bare_arith && (bytes[i..].starts_with(b"<(") || bytes[i..].starts_with(b">(")))
-    {
-        frames.push(HeredocFrame {
-            kind: HeredocKind::CommandSub { paren_depth: 1 },
-            quote: None,
-        });
+    if bytes[i..].starts_with(b"${") {
+        frames.push(HeredocFrame::new(HeredocKind::ParamBrace));
         return Some(2);
     }
-    if allow_bare_arith && word_start && bytes[i..].starts_with(b"((") {
-        frames.push(HeredocFrame {
-            kind: HeredocKind::Arith { paren_depth: 2 },
-            quote: None,
-        });
+    if bytes[i..].starts_with(b"$(")
+        || (allow_bare && (bytes[i..].starts_with(b"<(") || bytes[i..].starts_with(b">(")))
+    {
+        frames.push(HeredocFrame::new(HeredocKind::CommandSub {
+            paren_depth: 1,
+        }));
+        return Some(2);
+    }
+    if allow_bare && word_start && bytes[i..].starts_with(b"((") {
+        frames.push(HeredocFrame::new(HeredocKind::Arith { paren_depth: 2 }));
         return Some(2);
     }
     if bytes[i] == b'`' {
-        frames.push(HeredocFrame {
-            kind: HeredocKind::Backtick { in_double },
-            quote: None,
-        });
+        frames.push(HeredocFrame::new(HeredocKind::Backtick { in_double }));
         return Some(1);
     }
     None
+}
+
+fn step_paren(frames: &mut Vec<HeredocFrame>, top: usize, b: u8) -> bool {
+    match &mut frames[top].kind {
+        HeredocKind::Arith { paren_depth } | HeredocKind::CommandSub { paren_depth } => {
+            if b == b'(' {
+                *paren_depth += 1;
+            } else if b == b')' {
+                *paren_depth -= 1;
+                if *paren_depth == 0 {
+                    frames.pop();
+                    return true;
+                }
+            }
+        }
+        HeredocKind::Top | HeredocKind::Backtick { .. } | HeredocKind::ParamBrace => {}
+    }
+    false
+}
+
+struct HeredocScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    out: String,
+    frames: Vec<HeredocFrame>,
+    i: usize,
+    copied: usize,
+    word_start: bool,
+}
+
+impl<'a> HeredocScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            out: String::with_capacity(src.len()),
+            frames: vec![HeredocFrame::new(HeredocKind::Top)],
+            i: 0,
+            copied: 0,
+            word_start: true,
+        }
+    }
+
+    fn step_quoted(&mut self, top: usize, q: QuoteKind, b: u8) {
+        let in_dq_bt = matches!(
+            self.frames[top].kind,
+            HeredocKind::Backtick { in_double: true }
+        );
+        if matches!(self.frames[top].kind, HeredocKind::Backtick { .. }) && b == b'`' {
+            self.frames.pop();
+            self.word_start = false;
+            self.i += 1;
+            return;
+        }
+        match q {
+            QuoteKind::Single => {
+                if b == b'\'' {
+                    self.frames[top].quote = None;
+                }
+                self.word_start = false;
+                self.i = step_char(self.src, self.i);
+            }
+            QuoteKind::AnsiC => {
+                if b == b'\'' {
+                    self.frames[top].quote = None;
+                    self.i += 1;
+                } else if b == b'\\' && self.bytes.get(self.i + 1).is_some_and(|&nb| nb != b'\n') {
+                    self.i = step_char(self.src, self.i + 1);
+                } else {
+                    self.i = step_char(self.src, self.i);
+                }
+                self.word_start = false;
+            }
+            QuoteKind::Double => {
+                if let Some(step) =
+                    push_substitution(self.bytes, self.i, true, false, false, &mut self.frames)
+                {
+                    self.i += step;
+                    self.word_start = true;
+                    return;
+                }
+                if b == b'\\' {
+                    if in_dq_bt && self.bytes.get(self.i + 1) == Some(&b'"') {
+                        self.frames[top].quote = None;
+                        self.word_start = false;
+                        self.i += 2;
+                        return;
+                    }
+                    self.i = match self.bytes.get(self.i + 1) {
+                        Some(&b'\n') => self.i + 2,
+                        Some(_) => step_char(self.src, self.i + 1),
+                        None => self.i + 1,
+                    };
+                    self.word_start = false;
+                    return;
+                }
+                if b == b'"' {
+                    self.frames[top].quote = None;
+                }
+                self.word_start = false;
+                self.i = step_char(self.src, self.i);
+            }
+        }
+    }
+
+    fn step_nested_expansion(&mut self, top: usize, kind: HeredocKind, b: u8) {
+        if let Some(step) =
+            push_substitution(self.bytes, self.i, false, false, false, &mut self.frames)
+        {
+            self.i += step;
+            self.word_start = true;
+            return;
+        }
+        if kind == HeredocKind::ParamBrace {
+            if self.bytes[self.i..].starts_with(b"$'") {
+                self.frames[top].quote = Some(QuoteKind::AnsiC);
+                self.i += 2;
+            } else if matches!(b, b'\'' | b'"') {
+                self.frames[top].quote = Some(if b == b'\'' {
+                    QuoteKind::Single
+                } else {
+                    QuoteKind::Double
+                });
+                self.i += 1;
+            } else if b == b'}' {
+                self.frames.pop();
+                self.word_start = false;
+                self.i += 1;
+            } else {
+                self.i = step_char(self.src, self.i);
+            }
+            return;
+        }
+        let popped = step_paren(&mut self.frames, top, b);
+        self.word_start = if popped { false } else { is_shell_boundary(b) };
+        self.i = step_char(self.src, self.i);
+    }
+
+    fn skip_heredoc_bodies(&mut self, top: usize) {
+        while !self.frames[top].pending.is_empty() && self.i < self.src.len() {
+            let raw_end = self.src[self.i..]
+                .find('\n')
+                .map_or(self.src.len(), |n| self.i + n + 1);
+            let line = self.src[self.i..raw_end]
+                .strip_suffix('\n')
+                .unwrap_or(&self.src[self.i..raw_end]);
+            let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+            let (delim, strip_tabs) = &self.frames[top].pending[0];
+            let candidate = if *strip_tabs {
+                line_no_cr.trim_start_matches('\t')
+            } else {
+                line_no_cr
+            };
+            if candidate == delim {
+                self.frames[top].pending.remove(0);
+            }
+            self.i = raw_end;
+            self.copied = self.i;
+        }
+    }
+
+    fn try_consume_heredoc(&mut self, top: usize) -> bool {
+        let p1 = skip_continuations(self.bytes, self.i + 1);
+        if self.bytes.get(p1) != Some(&b'<') {
+            return false;
+        }
+        let p2 = skip_continuations(self.bytes, p1 + 1);
+        if self.bytes.get(p2) == Some(&b'<') {
+            self.i = p2 + 1;
+            self.word_start = true;
+            return true;
+        }
+        let op_start = optional_fd_start(self.bytes, self.i, self.copied);
+        let strip_tabs = self.bytes.get(p2) == Some(&b'-');
+        let mut d = if strip_tabs { p2 + 1 } else { p2 };
+        loop {
+            d = skip_continuations(self.bytes, d);
+            if matches!(self.bytes.get(d), Some(b' ' | b'\t')) {
+                d += 1;
+            } else {
+                break;
+            }
+        }
+        let (delim, next) = read_heredoc_delimiter(self.src, d);
+        if let Some(delim) = delim {
+            self.out.push_str(&self.src[self.copied..op_start]);
+            self.out.push(' ');
+            self.copied = next;
+            self.frames[top].pending.push((delim, strip_tabs));
+        }
+        self.i = next;
+        self.word_start = true;
+        true
+    }
+
+    fn scan(mut self) -> String {
+        while let Some(&b) = self.bytes.get(self.i) {
+            let top = self.frames.len() - 1;
+            let kind = self.frames[top].kind;
+            if let Some(q) = self.frames[top].quote {
+                self.step_quoted(top, q, b);
+                continue;
+            }
+            if b == b'\\' {
+                if matches!(kind, HeredocKind::Backtick { in_double: true })
+                    && self.bytes.get(self.i + 1) == Some(&b'"')
+                {
+                    self.frames[top].quote = Some(QuoteKind::Double);
+                    self.word_start = false;
+                    self.i += 2;
+                    continue;
+                }
+                self.i = match self.bytes.get(self.i + 1) {
+                    Some(&b'\n') => self.i + 2,
+                    Some(_) => {
+                        self.word_start = false;
+                        step_char(self.src, self.i + 1)
+                    }
+                    None => self.i + 1,
+                };
+                continue;
+            }
+            if matches!(kind, HeredocKind::Arith { .. } | HeredocKind::ParamBrace) {
+                self.step_nested_expansion(top, kind, b);
+                continue;
+            }
+            if b == b'#' && self.word_start {
+                self.i = self.src[self.i..]
+                    .find('\n')
+                    .map_or(self.src.len(), |n| self.i + n);
+                continue;
+            }
+            if b == b'\n' {
+                self.out.push_str(&self.src[self.copied..=self.i]);
+                self.i += 1;
+                self.copied = self.i;
+                self.word_start = true;
+                self.skip_heredoc_bodies(top);
+                continue;
+            }
+            if matches!(kind, HeredocKind::Backtick { .. }) && b == b'`' {
+                self.frames.pop();
+                self.word_start = false;
+                self.i += 1;
+                continue;
+            }
+            if b == b'<' && self.try_consume_heredoc(top) {
+                continue;
+            }
+            if let Some(step) = push_substitution(
+                self.bytes,
+                self.i,
+                false,
+                true,
+                self.word_start,
+                &mut self.frames,
+            ) {
+                self.i += step;
+                self.word_start = true;
+                continue;
+            }
+            let popped = step_paren(&mut self.frames, top, b);
+            if self.bytes[self.i..].starts_with(b"$'") {
+                self.frames[top].quote = Some(QuoteKind::AnsiC);
+                self.word_start = false;
+                self.i += 2;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"') {
+                self.frames[top].quote = Some(if b == b'\'' {
+                    QuoteKind::Single
+                } else {
+                    QuoteKind::Double
+                });
+                self.word_start = false;
+                self.i += 1;
+                continue;
+            }
+            self.word_start = if popped { false } else { is_shell_boundary(b) };
+            self.i = step_char(self.src, self.i);
+        }
+        self.out.push_str(&self.src[self.copied..]);
+        self.out
+    }
 }
 
 /// `command` with every heredoc body and closing delimiter removed, keeping
@@ -241,223 +568,119 @@ fn blank_heredoc_bodies(command: &str) -> std::borrow::Cow<'_, str> {
     if !command.contains("<<") {
         return std::borrow::Cow::Borrowed(command);
     }
-    let mut out = String::with_capacity(command.len());
-    let mut state = HeredocScanState {
-        frames: vec![HeredocFrame {
-            kind: HeredocKind::Top,
-            quote: None,
-        }],
-        pending: Vec::new(),
-        header_continued: false,
-    };
-
-    for raw_line in command.split_inclusive('\n') {
-        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        if !state.pending.is_empty() && !state.header_continued {
-            let (delim, strip_tabs) = &state.pending[0];
-            let candidate = if *strip_tabs {
-                line_no_cr.trim_start_matches('\t')
-            } else {
-                line_no_cr
-            };
-            if candidate == delim {
-                state.pending.remove(0);
-            }
-            continue;
-        }
-        let ended_escaped = scan_heredoc_headers(line_no_cr, &mut state, &mut out);
-        state.header_continued = ended_escaped && raw_line.ends_with('\n') && !line.ends_with('\r');
-        out.push_str(&raw_line[line_no_cr.len()..]);
-    }
-
-    std::borrow::Cow::Owned(out)
-}
-
-fn step_paren(frames: &mut Vec<HeredocFrame>, top: usize, b: u8) {
-    match &mut frames[top].kind {
-        HeredocKind::Arith { paren_depth } | HeredocKind::CommandSub { paren_depth } => {
-            if b == b'(' {
-                *paren_depth += 1;
-            } else if b == b')' {
-                *paren_depth -= 1;
-                if *paren_depth == 0 {
-                    frames.pop();
-                }
-            }
-        }
-        HeredocKind::Top | HeredocKind::Backtick { .. } => {}
-    }
-}
-
-/// Queue any `<<` or `<<-` heredoc delimiters opened on `line` outside quotes,
-/// comments and arithmetic (skipping `<<<` here-strings), isolate quoting
-/// inside `$(...)`, `<(...)`, `>(...)` and `` `...` ``, and blank each
-/// optional fd prefix plus `<<` and its delimiter. Returns whether `line` ended
-/// with an unescaped `\` outside single quotes and comments.
-fn scan_heredoc_headers(line: &str, state: &mut HeredocScanState, out: &mut String) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut copied = 0;
-    let mut word_start = true;
-    while let Some(&b) = bytes.get(i) {
-        let top = state.frames.len() - 1;
-        let frame = state.frames[top];
-        let in_dq_bt = matches!(frame.kind, HeredocKind::Backtick { in_double: true });
-        if let Some(q) = frame.quote {
-            if matches!(frame.kind, HeredocKind::Backtick { .. }) && b == b'`' {
-                state.frames.pop();
-                word_start = false;
-                i += 1;
-                continue;
-            }
-            if q == b'"'
-                && let Some(step) =
-                    push_substitution(bytes, i, true, false, false, &mut state.frames)
-            {
-                i += step;
-                word_start = true;
-                continue;
-            }
-            if b == b'\\' && q == b'"' {
-                if in_dq_bt && bytes.get(i + 1) == Some(&b'"') {
-                    state.frames[top].quote = None;
-                    word_start = false;
-                    i += 2;
-                    continue;
-                }
-                if i + 1 == bytes.len() {
-                    out.push_str(&line[copied..]);
-                    return true;
-                }
-                word_start = false;
-                i = step_char(line, i + 1);
-                continue;
-            }
-            if b == q {
-                state.frames[top].quote = None;
-            }
-            word_start = false;
-            i = step_char(line, i);
-            continue;
-        }
-        if b == b'\\' {
-            if in_dq_bt && bytes.get(i + 1) == Some(&b'"') {
-                state.frames[top].quote = Some(b'"');
-                word_start = false;
-                i += 2;
-                continue;
-            }
-            if i + 1 == bytes.len() {
-                out.push_str(&line[copied..]);
-                return true;
-            }
-            word_start = false;
-            i = step_char(line, i + 1);
-            continue;
-        }
-        if matches!(frame.kind, HeredocKind::Arith { .. }) {
-            if let Some(step) = push_substitution(bytes, i, false, false, false, &mut state.frames)
-            {
-                i += step;
-                word_start = true;
-                continue;
-            }
-            step_paren(&mut state.frames, top, b);
-            word_start = is_shell_boundary(b);
-            i = step_char(line, i);
-            continue;
-        }
-        if b == b'#' && word_start {
-            break;
-        }
-        if matches!(frame.kind, HeredocKind::Backtick { .. }) && b == b'`' {
-            state.frames.pop();
-            word_start = false;
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(b"<<<") {
-            i += 3;
-            word_start = true;
-            continue;
-        }
-        if bytes[i..].starts_with(b"<<") {
-            let op_start = optional_fd_start(bytes, i, copied);
-            i += 2;
-            let strip_tabs = bytes.get(i) == Some(&b'-');
-            i += usize::from(strip_tabs);
-            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-                i += 1;
-            }
-            let (delim, next) = read_heredoc_delimiter(line, i);
-            if let Some(delim) = delim {
-                out.push_str(&line[copied..op_start]);
-                out.push(' ');
-                copied = next;
-                state.pending.push((delim, strip_tabs));
-            }
-            i = next;
-            word_start = true;
-            continue;
-        }
-        if let Some(step) = push_substitution(bytes, i, false, true, word_start, &mut state.frames)
-        {
-            i += step;
-            word_start = true;
-            continue;
-        }
-        step_paren(&mut state.frames, top, b);
-        if matches!(b, b'\'' | b'"') {
-            state.frames[top].quote = Some(b);
-        }
-        word_start = is_shell_boundary(b);
-        i = step_char(line, i);
-    }
-    out.push_str(&line[copied..]);
-    false
+    std::borrow::Cow::Owned(HeredocScanner::new(command).scan())
 }
 
 /// Read one shell delimiter word starting at byte `start`, unquoting `'...'`,
-/// `"..."` and `\` escapes, and return `(delimiter, next_byte)`. An empty
-/// quoted word (`<<''` or `<<""`) yields `Some("")`, whereas a missing word
-/// yields `None`.
-fn read_heredoc_delimiter(line: &str, mut i: usize) -> (Option<String>, usize) {
+/// `"..."`, `$'...'`, `$"..."` and `\` escapes (whilst skipping unquoted and
+/// double-quoted `\<LF>` continuations), and return `(delimiter, next_byte)`.
+/// An empty quoted word (`<<''`, `<<""`, `<<$''`) yields `Some("")`, whereas a
+/// missing or unclosed-quote word yields `None`.
+fn read_heredoc_delimiter(command: &str, mut i: usize) -> (Option<String>, usize) {
+    let bytes = command.as_bytes();
     let mut delim = String::new();
-    let mut q: Option<char> = None;
+    let mut q: Option<QuoteKind> = None;
     let mut quoted = false;
-    while let Some(c) = line[i..].chars().next() {
-        if let Some(open) = q {
-            if c == open {
-                q = None;
-            } else {
-                delim.push(c);
-            }
-            i += c.len_utf8();
-            continue;
-        }
-        if c.is_ascii() && is_shell_boundary(c as u8) {
-            break;
-        }
-        match c {
-            '\'' | '"' => {
-                q = Some(c);
-                quoted = true;
-            }
-            '\\' => {
-                i += 1;
-                if let Some(esc) = line[i..].chars().next() {
-                    delim.push(esc);
-                    i += esc.len_utf8();
+    let mut ansi_span = String::new();
+    while let Some(c) = command[i..].chars().next() {
+        match q {
+            Some(QuoteKind::Single) => {
+                if c == '\'' {
+                    q = None;
+                } else {
+                    delim.push(c);
                 }
-                continue;
+                i += c.len_utf8();
             }
-            _ => delim.push(c),
+            Some(QuoteKind::AnsiC) => {
+                if c == '\'' {
+                    let (decoded, _) = crate::discover::lexer::decode_ansi_c(&ansi_span);
+                    delim.push_str(decoded.split('\0').next().unwrap_or_default());
+                    ansi_span.clear();
+                    q = None;
+                    i += 1;
+                } else if c == '\\' {
+                    ansi_span.push('\\');
+                    i += 1;
+                    if let Some(esc) = command[i..].chars().next() {
+                        ansi_span.push(esc);
+                        i += esc.len_utf8();
+                    }
+                } else {
+                    ansi_span.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            Some(QuoteKind::Double) => {
+                if c == '"' {
+                    q = None;
+                    i += 1;
+                } else if c == '\\' {
+                    i += 1;
+                    match command[i..].chars().next() {
+                        Some('\n') => i += 1,
+                        Some(esc @ ('$' | '`' | '"' | '\\')) => {
+                            delim.push(esc);
+                            i += 1;
+                        }
+                        _ => delim.push('\\'),
+                    }
+                } else {
+                    delim.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            None => {
+                if c == '\\' {
+                    i += 1;
+                    if let Some(esc) = command[i..].chars().next() {
+                        if esc != '\n' {
+                            delim.push(esc);
+                        }
+                        i += esc.len_utf8();
+                    }
+                    continue;
+                }
+                if c.is_ascii() && is_shell_boundary(c as u8) {
+                    break;
+                }
+                if bytes[i..].starts_with(b"$'") {
+                    q = Some(QuoteKind::AnsiC);
+                    quoted = true;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"$\"") {
+                    q = Some(QuoteKind::Double);
+                    quoted = true;
+                    i += 2;
+                    continue;
+                }
+                match c {
+                    '\'' => {
+                        q = Some(QuoteKind::Single);
+                        quoted = true;
+                    }
+                    '"' => {
+                        q = Some(QuoteKind::Double);
+                        quoted = true;
+                    }
+                    _ => delim.push(c),
+                }
+                i += c.len_utf8();
+            }
         }
-        i += c.len_utf8();
     }
-    let valid = !delim.is_empty() || (quoted && q.is_none());
+    let valid = q.is_none() && (!delim.is_empty() || quoted);
     (valid.then_some(delim), i)
+}
+
+fn unused_substitution_marker(s1: &str, s2: Option<&str>) -> String {
+    let mut marker = "…".to_owned();
+    while s1.contains(&marker) || s2.is_some_and(|s| s.contains(&marker)) {
+        marker.push('_');
+    }
+    marker
 }
 
 /// The program a Bash call's output is credited to: the first part of its
@@ -469,21 +692,22 @@ fn read_heredoc_delimiter(line: &str, mut i: usize) -> (Option<String>, usize) {
 /// records it (`cat f` is `read`, for `rtk read`) only when the whole command's
 /// rewrite, split the same way, has the part's own rewrite at the same
 /// position; any other part, and every part when the 2 splits differ in
-/// length, is named as typed. Any word holding a substitution placeholder in the
+/// length, is named as typed. Any word holding a blanked substitution in the
 /// program's place is named `(substitution)`. `excluded` and `prefixes` are the
 /// hook's, compiled and normalised.
 fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
     let stripped = blank_heredoc_bodies(command);
-    let blank = |text: &str| blank_substitutions(&blank_comments(text).code);
     // The hook defers an unattestable command (a substitution or heredoc among them) unrewritten.
     let hooked = (!unattestable_either_reading(command, ShellDialect::Posix))
         .then(|| rewrite_command_precompiled(command, excluded, prefixes))
-        .flatten()
-        .map(|whole| blank(&whole));
+        .flatten();
+    let marker = unused_substitution_marker(&stripped, hooked.as_deref());
+    let blank = |text: &str| blank_substitutions_with_marker(&blank_comments(text).code, &marker);
+    let hooked = hooked.map(|whole| blank(&whole).0);
     // Split the text the rewrite split, its line continuations collapsed as bash
     // joins the lines, whether or not the hook rewrites it.
     let collapsed = collapse_line_continuations(&stripped);
-    let blanked = blank(&collapsed);
+    let (blanked, saw_subst) = blank(&collapsed);
     let code = collapse_line_continuations(&blanked);
     let parts = split_for_permissions(&code);
     let hooked_parts = hooked
@@ -510,7 +734,7 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
         })
         .find(|program| !program.is_empty() && program != "cd")
         .map(|program| {
-            if program.contains('…') {
+            if saw_subst && program.contains(&marker) {
                 "(substitution)".to_string()
             } else {
                 program
@@ -520,21 +744,30 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
 }
 
 /// `command` with each command, arithmetic and process substitution replaced
-/// by the word `…`, so its `(` starts no part and its command is never the
-/// call's program: `X=$(pwd) make` is make. Quoting follows the shell: single
-/// quotes are literal, and `<(`/`>(` count only unquoted.
-fn blank_substitutions(command: &str) -> String {
+/// by `marker`, plus whether any substitution was replaced, so its `(` starts
+/// no part and its command is never the call's program: `X=$(pwd) make` is make.
+/// Quoting follows the shell: single quotes are literal, and `<(`/`>(` count
+/// only unquoted.
+fn blank_substitutions_with_marker(command: &str, marker: &str) -> (String, bool) {
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let (mut single, mut double) = (false, false);
     let (mut i, mut copied) = (0, 0);
+    let mut replaced = false;
     while let Some(&b) = bytes.get(i) {
+        let next = bytes.get(i + 1).copied();
         let opens_paren =
-            bytes.get(i + 1) == Some(&b'(') && (b == b'$' || (!double && matches!(b, b'<' | b'>')));
-        if !single && (b == b'`' || opens_paren) {
+            next == Some(b'(') && (b == b'$' || (!double && matches!(b, b'<' | b'>')));
+        let opens_brace = b == b'$' && next == Some(b'{');
+        if !single && (b == b'`' || opens_paren || opens_brace) {
             out.push_str(&command[copied..i]);
-            out.push('…');
-            i = substitution_end(bytes, i);
+            out.push_str(marker);
+            replaced = true;
+            i = if opens_brace {
+                param_brace_end(bytes, i)
+            } else {
+                substitution_end(bytes, i)
+            };
             copied = i;
             continue;
         }
@@ -547,7 +780,80 @@ fn blank_substitutions(command: &str) -> String {
         i += 1;
     }
     out.push_str(&command[copied..]);
-    out
+    (out, replaced)
+}
+
+fn param_brace_end(bytes: &[u8], start: usize) -> usize {
+    let mut frames = vec![None];
+    let mut i = start + 2;
+    while let Some(&b) = bytes.get(i) {
+        let top = frames.len() - 1;
+        match frames[top] {
+            Some(QuoteKind::Single) => {
+                if b == b'\'' {
+                    frames[top] = None;
+                }
+                i += 1;
+            }
+            Some(QuoteKind::AnsiC) => {
+                if b == b'\'' {
+                    frames[top] = None;
+                } else if b == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some(QuoteKind::Double) => {
+                if b == b'\\' {
+                    i += usize::from(i + 1 < bytes.len()) + 1;
+                } else if bytes[i..].starts_with(b"${") {
+                    frames.push(None);
+                    i += 2;
+                } else if bytes[i..].starts_with(b"$(") || b == b'`' {
+                    i = substitution_end(bytes, i);
+                } else {
+                    if b == b'"' {
+                        frames[top] = None;
+                    }
+                    i += 1;
+                }
+            }
+            None => {
+                if b == b'\\' {
+                    i += usize::from(i + 1 < bytes.len()) + 1;
+                } else if bytes[i..].starts_with(b"${") {
+                    frames.push(None);
+                    i += 2;
+                } else if bytes[i..].starts_with(b"$(") || b == b'`' {
+                    i = substitution_end(bytes, i);
+                } else if bytes[i..].starts_with(b"$'") {
+                    frames[top] = Some(QuoteKind::AnsiC);
+                    i += 2;
+                } else if matches!(b, b'\'' | b'"') {
+                    frames[top] = Some(if b == b'\'' {
+                        QuoteKind::Single
+                    } else {
+                        QuoteKind::Double
+                    });
+                    i += 1;
+                } else if b == b'}' {
+                    frames.pop();
+                    i += 1;
+                    if frames.is_empty() {
+                        return i;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+fn blank_substitutions(command: &str) -> String {
+    blank_substitutions_with_marker(command, "…").0
 }
 
 /// The byte after the substitution opening at `start`: past its closing
@@ -1537,6 +1843,154 @@ mod tests {
         assert_eq!(program("cd x && 3<<EOF make\nbody\nEOF"), "make");
         assert_eq!(program("cat 3<<EOF make\nbody\nEOF"), "cat");
         assert_eq!(program("foo3<<EOF\nmake\nEOF\ncargo test"), "foo3");
+    }
+
+    #[test]
+    fn test_heredoc_param_expansion_braces_and_nested_quotes() {
+        assert_eq!(program("X=${v#<<EOF}\ncargo test"), "cargo");
+        assert_eq!(program("X=\"${v#<<EOF}\"\ncargo test"), "cargo");
+        assert_eq!(program("X=${v#'}<<EOF'}\ncargo test"), "cargo");
+        assert_eq!(program("X=${v#$'}<<EOF'}\ncargo test"), "cargo");
+        assert_eq!(program("X=${v:-\"a}\" << EOF}\ncargo test"), "cargo");
+        assert_eq!(program("X=${v#\\}<<EOF}\ncargo test"), "cargo");
+        assert_eq!(program("X=${a:-${b#<<EOF}}\ncargo test"), "cargo");
+        assert_eq!(program("X=$(( 1 << 2 ))\ncargo test"), "cargo");
+        assert_eq!(
+            program("X=${v:-$(cat <<'EOF'\nmake\nEOF\n)}\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(blank_heredoc_bodies("X=${v#<<EOF"), "X=${v#<<EOF");
+    }
+
+    #[test]
+    fn test_heredoc_waits_for_complete_header_line() {
+        assert_eq!(program("<<EOF X=\"a\nb\" cargo test\nbody\nEOF"), "cargo");
+        assert_eq!(program("<<EOF X='a\nb' cargo test\nbody\nEOF"), "cargo");
+        assert_eq!(program("<<EOF X=$'a\nb' cargo test\nbody\nEOF"), "cargo");
+        assert_eq!(program("<<EOF X=${v#\n} cargo test\nbody\nEOF"), "cargo");
+        assert_eq!(
+            blank_heredoc_bodies("<<EOF X=$'a\\'\\\nb' cargo test\nbody\nEOF"),
+            "  X=$'a\\'\\\nb' cargo test\n"
+        );
+        assert_eq!(blank_heredoc_bodies("echo \"abc\\"), "echo \"abc\\");
+        assert_eq!(
+            blank_heredoc_bodies("<<EOF && echo \"abc\\"),
+            "  && echo \"abc\\"
+        );
+        assert_eq!(blank_heredoc_bodies("echo $'abc\\"), "echo $'abc\\");
+        assert_eq!(
+            blank_heredoc_bodies("echo <<EOF\nmake\nEOF\necho \\"),
+            "echo  \necho \\"
+        );
+    }
+
+    #[test]
+    fn test_heredoc_bash_delimiter_quote_removal() {
+        assert_eq!(program("<<$'EOF'\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("<<$'E\\x4fF'\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("<<$'E\\u004fF'\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("<<$'E\\'OF'\nmake\nE'OF\ncargo test"), "cargo");
+        assert_eq!(program("<<$''\nmake\n\ncargo test"), "cargo");
+        assert_eq!(program("<<$\"EOF\"\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("<<\"E\\\"OF\"\nmake\nE\"OF\ncargo test"), "cargo");
+        assert_eq!(program("<<\"E\\aOF\"\nmake\nE\\aOF\ncargo test"), "cargo");
+        assert_eq!(program("<<\"EO\\\nF\"\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("echo ok <<$'"), "echo");
+        assert_eq!(program("echo ok <<$'\\"), "echo");
+        assert_eq!(program("echo ok <<\""), "echo");
+        assert_eq!(program("echo ok <<$\""), "echo");
+    }
+
+    #[test]
+    fn test_heredoc_line_continuations_in_operator_fd_and_delimiter() {
+        assert_eq!(program("<<EO\\\nF\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("2\\\n<<EOF\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(
+            blank_heredoc_bodies("2\\\\\n<<EOF\nmake\nEOF\ncargo test"),
+            "2\\\\\n \ncargo test"
+        );
+        assert_eq!(program("echo a\\\\\n3<<EOF\nmake\nEOF\ncargo test"), "echo");
+        assert_eq!(program("2 \\\n<<EOF\nmake\nEOF\ncargo test"), "2");
+        assert_eq!(program("2foo\\\n<<EOF\nmake\nEOF\ncargo test"), "2foo");
+        assert_eq!(
+            program("<<- \\\n\t EOF\n\tmake\n\tEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(program("cat 2\\\n<<EOF\nmake\nEOF"), "cat");
+    }
+
+    #[test]
+    fn test_heredoc_hash_after_closed_substitution_stays_literal() {
+        assert_eq!(
+            program("cd x$(pwd)#suffix <<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd $(pwd)#suffix <<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd x`pwd`#suffix <<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd x${v}#suffix <<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd x$((1+1))#suffix <<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+    }
+
+    #[test]
+    fn test_substitution_marker_does_not_collide_with_literal_ellipsis() {
+        assert_eq!(program("…tool arg"), "…tool");
+        assert_eq!(program("cd $(pwd) && …tool arg"), "…tool");
+        assert_eq!(program("$(echo car)go …tool"), "(substitution)");
+        assert_eq!(program("${TOOL:-cargo} test"), "(substitution)");
+    }
+
+    #[test]
+    fn test_blank_substitutions_covers_param_brace_edges() {
+        for (command, blanked) in [
+            ("X=${v#'}'} cargo test", "X=… cargo test"),
+            ("X=${v#$'\\'a}'} cargo test", "X=… cargo test"),
+            ("X=${v#\"\\}\"} cargo test", "X=… cargo test"),
+            ("X=${v#\"${w#}}\"} cargo test", "X=… cargo test"),
+            ("X=${v#\"$(echo })\"} cargo test", "X=… cargo test"),
+            ("X=${v#\"a}\"} cargo test", "X=… cargo test"),
+            ("X=${v#\\}} cargo test", "X=… cargo test"),
+            ("X=${a:-${b#x}} cargo test", "X=… cargo test"),
+            ("X=${v:-$(echo })} cargo test", "X=… cargo test"),
+            ("X=${v#unclosed", "X=…"),
+        ] {
+            assert_eq!(blank_substitutions(command), blanked, "{command}");
+        }
+    }
+
+    #[test]
+    fn test_heredoc_nested_command_substitution_and_outer_queued() {
+        assert_eq!(
+            program(
+                "cd <<OUTER $(cat <<INNER\ninner body\nINNER\n)\nouter body\nOUTER\ncargo test"
+            ),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd <<OUTER $(\ncat <<INNER\ninner\nINNER\n)\nouter\nOUTER\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd $(cat <<INNER\ninner\nINNER\n) <<OUTER\nouter\nOUTER\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program(
+                "cd <<FIRST <<SECOND $(cat <<INNER\ninner\nINNER\n)\nfirst\nFIRST\nsecond\nSECOND\ncargo test"
+            ),
+            "cargo"
+        );
     }
 
     #[test]
