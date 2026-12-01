@@ -287,7 +287,7 @@ fn run_compress(
     cmd.child_arg("-print0")
         .stdin(std::process::Stdio::inherit());
     let output = cmd.output().context("Failed to execute find")?;
-    let exit_code = crate::core::utils::exit_code_from_output(&output, "find");
+    let exit_code = crate::core::utils::exit_code_from_command(&cmd, &output.status, "find");
     {
         let mut stderr = std::io::stderr().lock();
         stderr.write_all(&output.stderr)?;
