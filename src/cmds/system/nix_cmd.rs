@@ -555,11 +555,12 @@ mod tests {
                 continue;
             }
             let raw = std::fs::read_to_string(&path).expect("read fixture");
+            let missing = format!("{name}: add its `nix search --json` count");
             let printed = JSON_COUNTS
                 .iter()
                 .find(|(fixture, _)| *fixture == name)
                 .map(|(_, count)| *count)
-                .unwrap_or_else(|| panic!("{name}: add its `nix search --json` count"));
+                .expect(&missing);
             let filtered = render_search(&raw, false, |_, _| None);
             checked += 1;
             let noun = if printed == 1 { "result" } else { "results" };
