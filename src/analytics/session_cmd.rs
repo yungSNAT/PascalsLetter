@@ -153,26 +153,161 @@ fn token_usage_report(usage: &TokenUsage, logs_read: usize, logs_total: usize) -
     report
 }
 
+/// `command` with every heredoc body and closing delimiter removed, keeping
+/// header lines intact, so a heredoc body line never names the call's program
+/// when the heredoc's own command is `cd` or absent.
+fn blank_heredoc_bodies(command: &str) -> std::borrow::Cow<'_, str> {
+    if !command.contains("<<") {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut quote: Option<u8> = None;
+
+    for raw_line in command.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        if !pending.is_empty() {
+            let (delim, strip_tabs) = &pending[0];
+            let candidate = if *strip_tabs {
+                line_no_cr.trim_start_matches('\t')
+            } else {
+                line_no_cr
+            };
+            if candidate == delim {
+                pending.remove(0);
+            }
+            continue;
+        }
+        scan_heredoc_headers(line_no_cr, &mut quote, &mut pending, &mut out);
+        out.push_str(&raw_line[line_no_cr.len()..]);
+    }
+
+    std::borrow::Cow::Owned(out)
+}
+
+/// Queue any `<<` or `<<-` heredoc delimiters opened on `line` outside quotes
+/// and comments (skipping `<<<` here-strings) and blank each `<<` redirect
+/// plus its delimiter so unspaced/spaced delimiters never look like commands.
+fn scan_heredoc_headers(
+    line: &str,
+    quote: &mut Option<u8>,
+    pending: &mut Vec<(String, bool)>,
+    out: &mut String,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut copied = 0;
+    let mut word_start = true;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(q) = *quote {
+            if b == q {
+                *quote = None;
+            } else if b == b'\\' && q == b'"' {
+                i += 1;
+            }
+            word_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'#' && word_start {
+            break;
+        }
+        if bytes[i..].starts_with(b"<<<") {
+            i += 3;
+            word_start = true;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<<") {
+            let op_start = i;
+            i += 2;
+            let strip_tabs = bytes.get(i) == Some(&b'-');
+            i += usize::from(strip_tabs);
+            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                i += 1;
+            }
+            let (delim, next) = read_heredoc_delimiter(line, i);
+            if !delim.is_empty() {
+                out.push_str(&line[copied..op_start]);
+                out.push(' ');
+                copied = next;
+                pending.push((delim, strip_tabs));
+            }
+            i = next;
+            word_start = true;
+            continue;
+        }
+        match b {
+            b'\\' => i += 1,
+            b'\'' | b'"' => *quote = Some(b),
+            _ => {}
+        }
+        word_start =
+            b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>');
+        i += 1;
+    }
+    out.push_str(&line[copied..]);
+}
+
+/// Read one shell delimiter word starting at byte `start`, unquoting `'...'`,
+/// `"..."` and `\` escapes, and return `(delimiter, next_byte)`.
+fn read_heredoc_delimiter(line: &str, mut i: usize) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut delim = String::new();
+    let mut q: Option<u8> = None;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(open) = q {
+            if b == open {
+                q = None;
+            } else {
+                delim.push(b as char);
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>') {
+            break;
+        }
+        match b {
+            b'\'' | b'"' => q = Some(b),
+            b'\\' => {
+                i += 1;
+                if let Some(&esc) = bytes.get(i) {
+                    delim.push(esc as char);
+                }
+            }
+            _ => delim.push(b as char),
+        }
+        i += 1;
+    }
+    (delim, i)
+}
+
 /// The program a Bash call's output is credited to: the first part of its
 /// chain, across lines and subshells, that runs something other than `cd`, so
-/// `cd app && cargo test` is cargo. The chain is split with its line
-/// continuations collapsed, as bash joins the lines. A part is named as RTK
+/// `cd app && cargo test` is cargo. Heredoc bodies are skipped, and the chain is
+/// split with its line continuations collapsed as bash joins the lines (both
+/// before and after substitution blanking so nested quotes inside `$(...)` do
+/// not hide a trailing `\<newline>`). A part is named as RTK
 /// records it (`cat f` is `read`, for `rtk read`) only when the whole command's
 /// rewrite, split the same way, has the part's own rewrite at the same
 /// position; any other part, and every part when the 2 splits differ in
-/// length, is named as typed. A substitution in the program's place is named
-/// `(substitution)`. `excluded` and `prefixes` are the hook's, compiled and
-/// normalised.
+/// length, is named as typed. Any word holding a substitution placeholder in the
+/// program's place is named `(substitution)`. `excluded` and `prefixes` are the
+/// hook's, compiled and normalised.
 fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String]) -> String {
+    let stripped = blank_heredoc_bodies(command);
     let blank = |text: &str| blank_substitutions(&blank_comments(text).code);
-    // The hook defers an unattestable command (a substitution among them) unrewritten.
+    // The hook defers an unattestable command (a substitution or heredoc among them) unrewritten.
     let hooked = (!unattestable_either_reading(command, ShellDialect::Posix))
         .then(|| rewrite_command_precompiled(command, excluded, prefixes))
         .flatten()
         .map(|whole| blank(&whole));
     // Split the text the rewrite split, its line continuations collapsed as bash
     // joins the lines, whether or not the hook rewrites it.
-    let code = blank(&collapse_line_continuations(command));
+    let collapsed = collapse_line_continuations(&stripped);
+    let blanked = blank(&collapsed);
+    let code = collapse_line_continuations(&blanked);
     let parts = split_for_permissions(&code);
     let hooked_parts = hooked
         .as_deref()
@@ -198,7 +333,7 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
         })
         .find(|program| !program.is_empty() && program != "cd")
         .map(|program| {
-            if program == "…" {
+            if program.contains('…') {
                 "(substitution)".to_string()
             } else {
                 program
@@ -1050,6 +1185,8 @@ mod tests {
         // A substitution as the program word runs a program the text cannot name.
         assert_eq!(program("$(which cargo) test"), "(substitution)");
         assert_eq!(program("`which cargo` test"), "(substitution)");
+        assert_eq!(program("$(echo car)go test"), "(substitution)");
+        assert_eq!(program("foo$(echo bar) baz"), "(substitution)");
         assert_eq!(program("$(pwd)/run.sh x"), "run.sh");
     }
 
@@ -1101,7 +1238,9 @@ mod tests {
         // Bash runs make with X set; a leading assignment is not the program.
         assert_eq!(program("X=$(pwd) \\\nmake"), "make");
         // A heredoc's own command comes before its body, so a continuation in
-        // the body cannot change the name.
+        // the body cannot change the name unless that command is `cd` or
+        // absent; heredoc bodies themselves are skipped so body lines never
+        // pose as commands.
         assert_eq!(
             program("cat notes.txt && python3 - <<'EOF'\nx = 1 + \\\n2\nEOF"),
             "cat"
@@ -1110,6 +1249,21 @@ mod tests {
             program("cd x && python3 - <<'EOF'\nprint(1 + \\\n2)\nEOF"),
             "python3"
         );
+        assert_eq!(program("<<'EOF'\nmake\nEOF"), "(none)");
+        assert_eq!(program("cd x && << EOF\nmake\nEOF"), "(none)");
+        assert_eq!(program("cd x && <<'EOF'\nmake\nEOF"), "(none)");
+        assert_eq!(program("cd x && <<'EOF'\nmake \\\nEOF"), "(none)");
+        assert_eq!(program("cd x <<'EOF'\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(program("<<'EOF' cat\nmake\nEOF"), "cat");
+        assert_eq!(
+            program("cd x && <<-'EOF'\n\tmake\n\tEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(program("cat <<\\EOF && echo ok\nmake\nEOF"), "cat");
+        assert_eq!(program("echo \"\\\"<<\" && \\ls"), "echo");
+        assert_eq!(program("# <<EOF\ncargo test"), "cargo");
+        assert_eq!(program("cd x <<< \"hello\"\nmake"), "make");
+        assert_eq!(program("cd \"$(grep -l \"it's\" f)\" && \\\nmake"), "make");
         // A blank line between parts is no part on either side.
         assert_eq!(program("cd app &&\n\ncat a"), "read");
     }
