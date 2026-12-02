@@ -306,6 +306,94 @@ fn show_flags_each_kind_of_rule_and_validate_names_what_is_missing() {
 }
 
 #[test]
+fn configured_tasks_show_their_usage_and_validate_generate_inputs() {
+    let worker = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let home = Home::with_pipeline(&format!(
+        r#"[pipeline]
+name = "notes"
+
+[upstream.fixture]
+provider = "google"
+model = "fixture-model"
+api_key_env = "RTK_TEST_NOTE_WORKER"
+base_url = "https://127.0.0.1:{}"
+timeout_secs = 1
+
+[task.draft-note]
+kind = "generate"
+upstream = "fixture"
+
+[task.brief-note]
+kind = "summarize"
+"#,
+        worker.local_addr().unwrap().port(),
+    ));
+    let run = |args: &[&str]| {
+        let mut cmd = home.command(args);
+        cmd.env("RTK_TEST_NOTE_WORKER", "unused-fixture-value");
+        Home::run(cmd, Stdio::null())
+    };
+    let usage = r#"rtk draft-note --spec "..." --reference <file> --target <file>"#;
+    let result = run(&["tasks", "list"]);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let listing = result.stdout;
+    let rows: Vec<_> = listing
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for expected in [
+        "task kind upstream usage".to_owned(),
+        format!("draft-note generate fixture {usage}"),
+        r#"brief-note summarize (none — inert) rtk brief-note --question "..." <paths...>"#
+            .to_owned(),
+    ] {
+        assert!(
+            rows.contains(&expected),
+            "missing {expected:?} in {listing}"
+        );
+    }
+
+    let target = home.path().join("notes.txt");
+    let reference = home.write("reference.txt", "Meeting notes\n");
+    let target_arg = target.to_str().unwrap();
+    let reference_arg = reference.to_str().unwrap();
+    for (args, error) in [
+        (
+            &["draft-note"][..],
+            "generate needs --target <file>".to_owned(),
+        ),
+        (
+            &["draft-note", "--target", target_arg],
+            "generate refuses to run without --reference <file>".to_owned(),
+        ),
+        (
+            &[
+                "draft-note",
+                "--target",
+                target_arg,
+                "--reference",
+                reference_arg,
+            ],
+            format!("generate needs --spec \"...\"\nusage: {usage}"),
+        ),
+    ] {
+        let out = run(args);
+        assert!(
+            out.code.is_some_and(|code| code != 0),
+            "{args:?}: {}",
+            out.stdout
+        );
+        assert!(out.stderr.contains(&error), "{args:?}: {}", out.stderr);
+    }
+    assert!(!target.exists());
+    assert_eq!(
+        worker.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn methods_list_names_every_method_chain_and_directive() {
     let out = Home::new().ok(&["methods", "list"]);
     for expected in [
