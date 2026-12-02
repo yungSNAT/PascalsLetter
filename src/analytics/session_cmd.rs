@@ -547,11 +547,6 @@ fn bare_arith_start(bytes: &[u8], i: usize) -> Option<usize> {
     Some(p2)
 }
 
-fn push_dollar_brace(in_double: bool, p1: usize, frames: &mut Vec<ShellFrame>) -> usize {
-    push_frame(frames, ShellKind::ParamBrace(ParamState::new(in_double)));
-    p1
-}
-
 fn push_substitution(
     bytes: &[u8],
     i: usize,
@@ -584,7 +579,10 @@ fn push_substitution(
                 Some(p1)
             }
         }
-        (b'$', Some((b'{', p1))) => Some(push_dollar_brace(in_double, p1, frames)),
+        (b'$', Some((b'{', p1))) => {
+            push_frame(frames, ShellKind::ParamBrace(ParamState::new(in_double)));
+            Some(p1)
+        }
         (b'<' | b'>', Some((b'(', p1))) if allow_bare => {
             push_frame(frames, ShellKind::CommandSub { paren_depth: 1 });
             Some(p1)
@@ -707,16 +705,19 @@ impl<'a> ShellState<'a> {
         match self.bytes.get(self.i + 1) {
             Some(&b'\n') => {
                 self.i += 2;
+                return;
             }
             Some(&b'"') if in_double => {
                 let frame = &mut self.frames[top];
                 toggle_backtick_double(&mut frame.kind, &mut frame.quote, toggle_double);
                 self.word_start = false;
                 self.i += 2;
+                return;
             }
             Some(&b'$') => {
                 self.word_start = false;
                 self.i += 1;
+                return;
             }
             Some(&b'\\') => {
                 self.i = skip_continuations(self.bytes, self.i + 2);
@@ -731,20 +732,15 @@ impl<'a> ShellState<'a> {
                 } else if self.i < self.bytes.len() && self.bytes[self.i] != b'`' {
                     self.i = step_char(self.src, self.i);
                 }
-                if !cont {
-                    self.word_start = false;
-                    if toggle_double == Some(false) {
-                        mark_param_escape(&mut self.frames[top].kind);
-                    }
+                if cont {
+                    return;
                 }
             }
-            _ => {
-                self.word_start = false;
-                if toggle_double == Some(false) {
-                    mark_param_escape(&mut self.frames[top].kind);
-                }
-                self.i = escape_end(self.src, self.i).0;
-            }
+            _ => self.i = escape_end(self.src, self.i).0,
+        }
+        self.word_start = false;
+        if toggle_double == Some(false) {
+            mark_param_escape(&mut self.frames[top].kind);
         }
     }
 
@@ -1395,8 +1391,14 @@ fn step_delim_backtick_backslash(
             toggle_backtick_double(&mut frame.kind, &mut frame.quote, toggle_double);
             delim.push_str("\\\"");
             cur.i = next;
+            frame.word_start = false;
+            return;
         }
-        Some(('$', _)) => delim.push('\\'),
+        Some(('$', _)) => {
+            delim.push('\\');
+            frame.word_start = false;
+            return;
+        }
         Some(('\\', next)) => {
             delim.push_str("\\\\");
             cur.i = next;
@@ -4277,10 +4279,14 @@ mod tests {
             "X=\"`echo ${a[x]\\\\##it's}`\" && cargo test",
             "X=`echo \"${a[x]\\\\\n#'\"'}\"` && cargo test",
             "X=\"`echo ${a[x]\\\\\n#'}'}`\" && cargo test",
+            "X=\"`echo \\\"\\#\\\"`\" && cargo test",
+            "X=`echo $'a\\#b'` && cargo test",
             "cd . <<${a[x]\\\n#'}'}\nmake\n${a[x]\\\n#'}'}\ncargo test",
             "cd . <<$(echo \"${a[x]\\\n#'}'}\")\nmake\n$(echo \"${a[x]\\\n#'}'}\")\ncargo test",
             "cd . <<$(echo \"${a[x]\\##it's}\")\nmake\n$(echo \"${a[x]\\##it's}\")\ncargo test",
             "cd . <<`echo \"${a[x]\\##it's}\"`\nmake\n`echo \"${a[x]\\##it's}\"`\ncargo test",
+            "cd . <<`echo \"${\\$#'}$('}\"`\nmake\n`echo \"${\\$#'}$('}\"`\ncargo test",
+            "cd . <<`echo $'a\\#b'`\nmake\n`echo $'a\\#b'`\ncargo test",
         ] {
             assert_eq!(program(command), "cargo", "{command}");
         }
