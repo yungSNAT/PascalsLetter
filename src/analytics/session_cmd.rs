@@ -251,7 +251,8 @@ impl ParamState {
     fn advance_start(&mut self, c: char, is_bang: bool) -> bool {
         if !is_bang && c == '!' {
             self.part = ParamPart::Bang;
-        } else if !is_bang && matches!(c, '$' | '-') {
+        } else if (!is_bang && matches!(c, '$' | '-')) || (is_bang && matches!(c, '!' | '$' | '#'))
+        {
             self.part = ParamPart::AfterParam;
         } else if is_bang && matches!(c, '%' | '/') {
             return self.finish_param_or_op(c, true);
@@ -4173,9 +4174,21 @@ mod tests {
         (state, closed)
     }
 
+    fn assert_param_seq_cases(cases: &[(bool, &str, ParamPart, bool, bool)]) {
+        for &(in_double, seq, expected_part, expected_sq, expected_closed) in cases {
+            let (state, closed) = run_param_seq(in_double, seq);
+            assert!(
+                state.part == expected_part
+                    && state.single_quotes == expected_sq
+                    && closed == expected_closed,
+                "{seq:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_r3_s11_param_state_transitions() {
-        for (in_double, seq, expected_part, expected_sq, expected_closed) in [
+        assert_param_seq_cases(&[
             (false, "", ParamPart::Start, true, false),
             (true, "}", ParamPart::Body, false, true),
             (true, ":x}", ParamPart::Body, false, true),
@@ -4191,18 +4204,6 @@ mod tests {
             (true, "?}", ParamPart::Body, false, true),
             (true, "$#", ParamPart::Body, true, false),
             (true, "-%", ParamPart::Body, true, false),
-            (true, "!}", ParamPart::Body, false, true),
-            (true, "!-", ParamPart::Body, false, false),
-            (true, "!$", ParamPart::Body, false, false),
-            (true, "!%", ParamPart::Body, true, false),
-            (true, "!/", ParamPart::Body, true, false),
-            (true, "!#", ParamPart::Hash, false, false),
-            (true, "!##", ParamPart::Body, true, false),
-            (true, "!a_1#", ParamPart::Body, true, false),
-            (true, "!1#", ParamPart::Body, true, false),
-            (true, "!@#", ParamPart::Body, true, false),
-            (true, "!*}", ParamPart::Body, false, true),
-            (true, "!?}", ParamPart::Body, false, true),
             (true, "#}", ParamPart::Body, false, true),
             (true, "#!", ParamPart::Body, false, false),
             (true, "#1", ParamPart::Body, false, false),
@@ -4211,14 +4212,45 @@ mod tests {
             (true, "#/", ParamPart::Body, true, false),
             (true, "#_a[0]#", ParamPart::Body, false, false),
             (true, "#ab1}", ParamPart::Body, false, true),
+        ]);
+    }
+
+    #[test]
+    fn test_r4_s12_bang_param_state_transitions() {
+        assert_param_seq_cases(&[
+            (true, "!}", ParamPart::Body, false, true),
+            (true, "!-", ParamPart::Body, false, false),
+            (true, "!$", ParamPart::AfterParam, false, false),
+            (true, "!$#", ParamPart::Body, true, false),
+            (true, "!!", ParamPart::AfterParam, false, false),
+            (true, "!!#", ParamPart::Body, true, false),
+            (true, "!%", ParamPart::Body, true, false),
+            (true, "!/", ParamPart::Body, true, false),
+            (true, "!#", ParamPart::AfterParam, false, false),
+            (true, "!##", ParamPart::Body, true, false),
+            (true, "!#a[", ParamPart::Body, false, false),
+            (true, "!a_1#", ParamPart::Body, true, false),
+            (true, "!1#", ParamPart::Body, true, false),
+            (true, "!@#", ParamPart::Body, true, false),
+            (true, "!*}", ParamPart::Body, false, true),
+            (true, "!?}", ParamPart::Body, false, true),
+        ]);
+    }
+
+    #[test]
+    fn test_r4_s12_bang_heredoc_delimiters() {
+        for delim in ["$(echo \"${!!#'\"'}\")", "$(echo \"${!#a[}\")"] {
+            let cmd = format!("cd . <<{delim}\nmake\n{delim}\ncargo test");
+            assert_eq!(blank_heredoc_bodies(&cmd), "cd .  \ncargo test", "{delim}");
+            assert_eq!(program(&cmd), "cargo", "{delim}");
+        }
+        for cmd in [
+            "X=\"${!!#'\"'}\" && cargo test",
+            "X=\"${!$#'\"'}\" && cargo test",
+            "X=\"${!#a[}\" && cargo test",
         ] {
-            let (state, closed) = run_param_seq(in_double, seq);
-            assert!(
-                state.part == expected_part
-                    && state.single_quotes == expected_sq
-                    && closed == expected_closed,
-                "{seq:?}"
-            );
+            assert_eq!(blank_substitutions(cmd), "X=\"…\" && cargo test", "{cmd}");
+            assert_eq!(program(cmd), "cargo", "{cmd}");
         }
     }
 
