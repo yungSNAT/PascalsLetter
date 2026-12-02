@@ -164,19 +164,26 @@ enum QuoteKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParamPart {
     Start,
-    Prefix,
+    Bang,
+    Hash,
     Ident,
-    Subscript(usize),
+    LenIdent,
+    Digits,
+    Subscript {
+        depth: usize,
+        allow_pattern_op: bool,
+    },
+    AfterParam,
     Body,
 }
 
 impl ParamPart {
     fn subst_in_double(self, in_double: bool) -> bool {
-        in_double && !matches!(self, Self::Subscript(_))
+        in_double && !matches!(self, Self::Subscript { .. })
     }
 
     fn quote_rules(self, single_quotes: bool) -> (bool, bool) {
-        if matches!(self, Self::Subscript(_)) {
+        if matches!(self, Self::Subscript { .. }) {
             (true, true)
         } else {
             (single_quotes, single_quotes)
@@ -184,37 +191,36 @@ impl ParamPart {
     }
 
     fn on_nested(&mut self) {
-        if !matches!(self, Self::Subscript(_)) {
+        if !matches!(self, Self::Subscript { .. }) {
             *self = Self::Body;
         }
     }
+}
 
-    /// Advance `self` on non-quote, non-escaped character `c`; returns `true` when `}` closes the brace.
-    fn advance(&mut self, c: char) -> bool {
-        match *self {
-            Self::Start if matches!(c, '!' | '#') => *self = Self::Prefix,
-            Self::Start | Self::Prefix if c.is_ascii_alphabetic() || c == '_' => {
-                *self = Self::Ident;
-            }
-            Self::Ident if c.is_ascii_alphanumeric() || c == '_' => {}
-            Self::Ident if c == '[' => *self = Self::Subscript(1),
-            Self::Subscript(ref mut depth) => match c {
-                '[' => *depth += 1,
-                ']' => {
-                    *depth -= 1;
-                    if *depth == 0 {
-                        *self = Self::Body;
-                    }
-                }
-                _ => {}
-            },
-            _ => {
-                *self = Self::Body;
-                return c == '}';
-            }
-        }
-        false
+fn param_head_part(c: char) -> Option<ParamPart> {
+    match c {
+        '#' => Some(ParamPart::Hash),
+        c if c.is_ascii_alphabetic() || c == '_' => Some(ParamPart::Ident),
+        c if c.is_ascii_digit() => Some(ParamPart::Digits),
+        '@' | '*' | '?' => Some(ParamPart::AfterParam),
+        _ => None,
     }
+}
+
+fn advance_subscript(depth: &mut usize, allow_pattern_op: bool, c: char) -> Option<ParamPart> {
+    if c == '[' {
+        *depth += 1;
+    } else if c == ']' {
+        *depth -= 1;
+        if *depth == 0 {
+            return Some(if allow_pattern_op {
+                ParamPart::AfterParam
+            } else {
+                ParamPart::Body
+            });
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,12 +231,78 @@ struct ParamState {
 }
 
 impl ParamState {
-    fn new(in_double: bool, single_quotes: bool) -> Self {
+    fn new(in_double: bool) -> Self {
         Self {
             in_double,
-            single_quotes,
+            single_quotes: !in_double,
             part: ParamPart::Start,
         }
+    }
+
+    fn finish_param_or_op(&mut self, c: char, allow_pattern_op: bool) -> bool {
+        self.part = ParamPart::Body;
+        if allow_pattern_op && matches!(c, '#' | '%' | '/') {
+            self.single_quotes = true;
+            return false;
+        }
+        c == '}'
+    }
+
+    fn advance_start(&mut self, c: char, is_bang: bool) -> bool {
+        if !is_bang && c == '!' {
+            self.part = ParamPart::Bang;
+        } else if !is_bang && matches!(c, '$' | '-') {
+            self.part = ParamPart::AfterParam;
+        } else if is_bang && matches!(c, '%' | '/') {
+            return self.finish_param_or_op(c, true);
+        } else if let Some(next) = param_head_part(c) {
+            self.part = next;
+        } else {
+            return self.finish_param_or_op(c, false);
+        }
+        false
+    }
+
+    fn advance_ident(&mut self, c: char, allow_pattern_op: bool) -> bool {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            false
+        } else if c == '[' {
+            self.part = ParamPart::Subscript {
+                depth: 1,
+                allow_pattern_op,
+            };
+            false
+        } else {
+            self.finish_param_or_op(c, allow_pattern_op)
+        }
+    }
+
+    fn advance(&mut self, c: char) -> bool {
+        match self.part {
+            ParamPart::Start => return self.advance_start(c, false),
+            ParamPart::Bang => return self.advance_start(c, true),
+            ParamPart::Hash => {
+                if c.is_ascii_alphabetic() || c == '_' {
+                    self.part = ParamPart::LenIdent;
+                } else {
+                    return self.finish_param_or_op(c, true);
+                }
+            }
+            ParamPart::Ident => return self.advance_ident(c, true),
+            ParamPart::LenIdent => return self.advance_ident(c, false),
+            ParamPart::Digits if c.is_ascii_digit() => {}
+            ParamPart::Digits | ParamPart::AfterParam => return self.finish_param_or_op(c, true),
+            ParamPart::Subscript {
+                ref mut depth,
+                allow_pattern_op,
+            } => {
+                if let Some(next) = advance_subscript(depth, allow_pattern_op, c) {
+                    self.part = next;
+                }
+            }
+            ParamPart::Body => return c == '}',
+        }
+        false
     }
 }
 
@@ -453,96 +525,6 @@ impl<'a> DelimCursor<'a> {
     }
 }
 
-fn consume_while(cur: &mut DelimCursor<'_>, pred: fn(char) -> bool) {
-    while let Some((n, after)) = cur.peek_after_continuations()
-        && pred(n)
-    {
-        cur.i = after;
-    }
-}
-
-fn skip_single_quote(cur: &mut DelimCursor<'_>, ansi_c: bool) -> bool {
-    while let Some(c) = cur.next_char() {
-        if c == '\'' {
-            return true;
-        }
-        if ansi_c && c == '\\' {
-            let _ = cur.next_char();
-        }
-    }
-    false
-}
-
-fn skip_param_subscript(cur: &mut DelimCursor<'_>) -> bool {
-    let mut depth = 1usize;
-    let mut in_double = false;
-    let mut scratch = String::new();
-    while let Some(c) = cur.next_char() {
-        if c == '\\' {
-            let _ = cur.next_char();
-        } else if let Some(sub) = push_delim_subst(cur, c, in_double, &mut scratch) {
-            if !read_delim_expansion(cur, sub, &mut scratch) {
-                return false;
-            }
-        } else if in_double {
-            if c == '"' {
-                in_double = false;
-            }
-        } else if let Some((q, next, _)) = delim_open_quote(cur, c, true, true) {
-            cur.i = next;
-            if q == QuoteKind::Double {
-                in_double = true;
-            } else if !skip_single_quote(cur, q == QuoteKind::AnsiC) {
-                return false;
-            }
-        } else if c == '[' {
-            depth += 1;
-        } else if c == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn param_brace_has_pattern_op(mut cur: DelimCursor<'_>) -> bool {
-    let Some(mut c) = cur.next_after_continuations() else {
-        return false;
-    };
-    if c == '!'
-        && let Some((next, after)) = cur.peek_after_continuations()
-        && !matches!(next, '%' | '/' | ':' | '-' | '=' | '+' | '}')
-    {
-        cur.i = after;
-        c = next;
-    }
-    if c == '#' {
-        return match cur.peek_after_continuations() {
-            Some(('#' | '%' | '/', after)) => {
-                let rest = DelimCursor::new(cur.src, after, cur.backtick_in_double);
-                !matches!(rest.peek_after_continuations(), Some(('}', _)) | None)
-            }
-            _ => false,
-        };
-    }
-    if c.is_ascii_alphabetic() || c == '_' {
-        consume_while(&mut cur, |n| n.is_ascii_alphanumeric() || n == '_');
-        if let Some(('[', after)) = cur.peek_after_continuations() {
-            cur.i = after;
-            if !skip_param_subscript(&mut cur) {
-                return false;
-            }
-        }
-    } else if c.is_ascii_digit() {
-        consume_while(&mut cur, |n| n.is_ascii_digit());
-    } else if !matches!(c, '@' | '*' | '?' | '$' | '-' | '!') {
-        return false;
-    }
-    matches!(cur.peek_after_continuations(), Some(('#' | '%' | '/', _)))
-}
-
 fn push_frame(frames: &mut Vec<ShellFrame>, kind: ShellKind) {
     let frame = ShellFrame::new(kind, frames);
     frames.push(frame);
@@ -565,19 +547,12 @@ fn bare_arith_start(bytes: &[u8], i: usize) -> Option<usize> {
     Some(p2)
 }
 
-fn push_dollar_brace(src: &str, in_double: bool, p1: usize, frames: &mut Vec<ShellFrame>) -> usize {
-    let bt_in_double = frames.last().and_then(ShellFrame::backtick_in_double);
-    let single_quotes =
-        !in_double || param_brace_has_pattern_op(DelimCursor::new(src, p1, bt_in_double));
-    push_frame(
-        frames,
-        ShellKind::ParamBrace(ParamState::new(in_double, single_quotes)),
-    );
+fn push_dollar_brace(in_double: bool, p1: usize, frames: &mut Vec<ShellFrame>) -> usize {
+    push_frame(frames, ShellKind::ParamBrace(ParamState::new(in_double)));
     p1
 }
 
 fn push_substitution(
-    src: &str,
     bytes: &[u8],
     i: usize,
     in_double: bool,
@@ -609,7 +584,7 @@ fn push_substitution(
                 Some(p1)
             }
         }
-        (b'$', Some((b'{', p1))) => Some(push_dollar_brace(src, in_double, p1, frames)),
+        (b'$', Some((b'{', p1))) => Some(push_dollar_brace(in_double, p1, frames)),
         (b'<' | b'>', Some((b'(', p1))) if allow_bare => {
             push_frame(frames, ShellKind::CommandSub { paren_depth: 1 });
             Some(p1)
@@ -655,6 +630,12 @@ fn is_backtick_escape(bytes: &[u8], i: usize, in_double: bool) -> bool {
             .is_some_and(|&next| is_backtick_escapable(next, in_double))
 }
 
+fn mark_param_escape(kind: &mut ShellKind) {
+    if let ShellKind::ParamBrace(p) = kind {
+        p.part.on_nested();
+    }
+}
+
 fn toggle_backtick_double(
     kind: &mut ShellKind,
     quote: &mut Option<QuoteKind>,
@@ -662,8 +643,8 @@ fn toggle_backtick_double(
 ) {
     if let Some(already_in_double) = toggle_double {
         *quote = (!already_in_double).then_some(QuoteKind::Double);
-        if !already_in_double && let ShellKind::ParamBrace(p) = kind {
-            p.part.on_nested();
+        if !already_in_double {
+            mark_param_escape(kind);
         }
     }
 }
@@ -752,25 +733,25 @@ impl<'a> ShellState<'a> {
                 }
                 if !cont {
                     self.word_start = false;
+                    if toggle_double == Some(false) {
+                        mark_param_escape(&mut self.frames[top].kind);
+                    }
                 }
             }
             _ => {
                 self.word_start = false;
+                if toggle_double == Some(false) {
+                    mark_param_escape(&mut self.frames[top].kind);
+                }
                 self.i = escape_end(self.src, self.i).0;
             }
         }
     }
 
     fn step_double_quoted(&mut self, top: usize, b: u8) {
-        if let Some(next) = push_substitution(
-            self.src,
-            self.bytes,
-            self.i,
-            true,
-            false,
-            false,
-            &mut self.frames,
-        ) {
+        if let Some(next) =
+            push_substitution(self.bytes, self.i, true, false, false, &mut self.frames)
+        {
             self.i = next;
             self.word_start = true;
             return;
@@ -856,7 +837,7 @@ impl<'a> ShellState<'a> {
             return;
         }
         let c = char_at(self.src, self.i);
-        let close = param.part.advance(c);
+        let close = param.advance(c);
         self.frames[top].kind = ShellKind::ParamBrace(param);
         if close {
             self.frames.pop();
@@ -873,7 +854,6 @@ impl<'a> ShellState<'a> {
             _ => false,
         };
         if let Some(next) = push_substitution(
-            self.src,
             self.bytes,
             self.i,
             subst_in_double,
@@ -908,6 +888,7 @@ impl<'a> ShellState<'a> {
         let (next, cont) = escape_end(self.src, self.i);
         if !cont {
             self.word_start = false;
+            mark_param_escape(&mut self.frames[top].kind);
         }
         self.i = next;
     }
@@ -923,7 +904,6 @@ impl<'a> ShellState<'a> {
             return;
         }
         if let Some(next) = push_substitution(
-            self.src,
             self.bytes,
             self.i,
             false,
@@ -1285,11 +1265,7 @@ fn push_delim_subst(
         Some(('{', p1)) => {
             cur.i = p1;
             delim.push_str("${");
-            let single_quotes = !in_double || param_brace_has_pattern_op(*cur);
-            Some(ShellKind::ParamBrace(ParamState::new(
-                in_double,
-                single_quotes,
-            )))
+            Some(ShellKind::ParamBrace(ParamState::new(in_double)))
         }
         _ => None,
     }
@@ -1437,6 +1413,9 @@ fn step_delim_backtick_backslash(
         None => delim.push('\\'),
     }
     frame.word_start = false;
+    if toggle_double == Some(false) {
+        mark_param_escape(&mut frame.kind);
+    }
 }
 
 fn step_delim_ansi_c(
@@ -1534,7 +1513,7 @@ fn step_delim_param_brace(
         return;
     }
     delim.push(c);
-    let close = param.part.advance(c);
+    let close = param.advance(c);
     stack[top].kind = ShellKind::ParamBrace(param);
     if close {
         stack.pop();
@@ -1577,6 +1556,7 @@ fn step_delim_unquoted_backslash(
         push_delim_backslash(cur, delim);
         if !cont {
             frame.word_start = false;
+            mark_param_escape(&mut frame.kind);
         }
     }
 }
@@ -1820,7 +1800,6 @@ fn blank_substitutions_with_marker(command: &str, marker: &str) -> (String, bool
             let in_double = quote == Some(QuoteKind::Double);
             let start = state.i;
             if let Some(next) = push_substitution(
-                state.src,
                 state.bytes,
                 start,
                 in_double,
@@ -4167,6 +4146,179 @@ mod tests {
             blank_substitutions("X=$(!(( 1 << 2 ))) && cargo test"),
             "X=… && cargo test"
         );
+    }
+
+    #[test]
+    fn test_r3_s11_deep_nested_param_subscripts() {
+        for depth in [30, 10_000] {
+            let body = format!("{}{}{}", "${a[\"".repeat(depth), "k", "\"]}".repeat(depth));
+            let assigned = format!("X=\"{body}\" && cargo test");
+            assert_eq!(blank_substitutions(&assigned), "X=\"…\" && cargo test");
+            assert_eq!(program(&assigned), "cargo");
+
+            let delim = format!("EOF{body}");
+            let heredoc = format!("cd . <<{delim}\nmake\n{delim}\ncargo test");
+            assert_eq!(program(&heredoc), "cargo");
+        }
+    }
+
+    fn run_param_seq(in_double: bool, seq: &str) -> (ParamState, bool) {
+        let mut state = ParamState::new(in_double);
+        let mut closed = false;
+        for c in seq.chars() {
+            closed = state.advance(c);
+        }
+        (state, closed)
+    }
+
+    #[test]
+    fn test_r3_s11_param_state_transitions() {
+        for (in_double, seq, expected_part, expected_sq, expected_closed) in [
+            (false, "", ParamPart::Start, true, false),
+            (true, "}", ParamPart::Body, false, true),
+            (true, ":x}", ParamPart::Body, false, true),
+            (true, "a_1[x[0]]", ParamPart::AfterParam, false, false),
+            (true, "a[x]#", ParamPart::Body, true, false),
+            (true, "a%", ParamPart::Body, true, false),
+            (true, "a/}", ParamPart::Body, true, true),
+            (true, "a:x", ParamPart::Body, false, false),
+            (true, "12/", ParamPart::Body, true, false),
+            (true, "1}", ParamPart::Body, false, true),
+            (true, "@#", ParamPart::Body, true, false),
+            (true, "*%", ParamPart::Body, true, false),
+            (true, "?}", ParamPart::Body, false, true),
+            (true, "$#", ParamPart::Body, true, false),
+            (true, "-%", ParamPart::Body, true, false),
+            (true, "!}", ParamPart::Body, false, true),
+            (true, "!-", ParamPart::Body, false, false),
+            (true, "!$", ParamPart::Body, false, false),
+            (true, "!%", ParamPart::Body, true, false),
+            (true, "!/", ParamPart::Body, true, false),
+            (true, "!#", ParamPart::Hash, false, false),
+            (true, "!##", ParamPart::Body, true, false),
+            (true, "!a_1#", ParamPart::Body, true, false),
+            (true, "!1#", ParamPart::Body, true, false),
+            (true, "!@#", ParamPart::Body, true, false),
+            (true, "!*}", ParamPart::Body, false, true),
+            (true, "!?}", ParamPart::Body, false, true),
+            (true, "#}", ParamPart::Body, false, true),
+            (true, "#!", ParamPart::Body, false, false),
+            (true, "#1", ParamPart::Body, false, false),
+            (true, "##", ParamPart::Body, true, false),
+            (true, "#%", ParamPart::Body, true, false),
+            (true, "#/", ParamPart::Body, true, false),
+            (true, "#_a[0]#", ParamPart::Body, false, false),
+            (true, "#ab1}", ParamPart::Body, false, true),
+        ] {
+            let (state, closed) = run_param_seq(in_double, seq);
+            assert!(
+                state.part == expected_part
+                    && state.single_quotes == expected_sq
+                    && closed == expected_closed,
+                "{seq:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_r3_s11_param_brace_bash_parity() {
+        for (command, blanked) in [
+            ("X=\"${a['x']#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${a[x]:-'y'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${a[x]:-'y}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${#a['x']}\" && cargo test", "X=\"…\" && cargo test"),
+            (
+                "X=\"${#a['x']#'}'}\" && cargo test",
+                "X=\"…'}\" && cargo test",
+            ),
+            ("X=\"${##x}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${##'a}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${#!}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${#!'}'}\" && cargo test", "X=\"…'}\" && cargo test"),
+            ("X=\"${#1}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${#1#'}'}\" && cargo test", "X=\"…'}\" && cargo test"),
+            ("X=\"${!%x}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${!a[x]#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${!1#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${1#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${@#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${$#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+            ("X=\"${-#'}'}\" && cargo test", "X=\"…\" && cargo test"),
+        ] {
+            assert_eq!(blank_substitutions(command), blanked, "{command}");
+            assert_eq!(program(command), "cargo", "{command}");
+        }
+        assert_eq!(blank_substitutions("X=\"${#a['}']}\""), "X=\"…\"");
+        assert_eq!(program("X=\"${#a['}']}\""), "(none)");
+    }
+
+    #[test]
+    fn test_r3_s11_param_brace_escapes_and_continuations() {
+        for (command, blanked) in [
+            (
+                "X=\"${a[x]\\\n#'}'}\" && cargo test",
+                "X=\"…\" && cargo test",
+            ),
+            (
+                "X=\"${a[x]\\##'a}'}\" && cargo test",
+                "X=\"…'}\" && cargo test",
+            ),
+            (
+                "X=\"${a[x]\\#it's}\" && cargo test",
+                "X=\"…\" && cargo test",
+            ),
+        ] {
+            assert_eq!(blank_substitutions(command), blanked, "{command}");
+            assert_eq!(program(command), "cargo", "{command}");
+        }
+        for command in [
+            "X=`echo \"${a[x]\\##it's}\"` && cargo test",
+            "X=`echo \"${a[x]\\\\##it's}\"` && cargo test",
+            "X=\"`echo ${a[x]\\\\##it's}`\" && cargo test",
+            "X=`echo \"${a[x]\\\\\n#'\"'}\"` && cargo test",
+            "X=\"`echo ${a[x]\\\\\n#'}'}`\" && cargo test",
+            "cd . <<${a[x]\\\n#'}'}\nmake\n${a[x]\\\n#'}'}\ncargo test",
+            "cd . <<$(echo \"${a[x]\\\n#'}'}\")\nmake\n$(echo \"${a[x]\\\n#'}'}\")\ncargo test",
+            "cd . <<$(echo \"${a[x]\\##it's}\")\nmake\n$(echo \"${a[x]\\##it's}\")\ncargo test",
+            "cd . <<`echo \"${a[x]\\##it's}\"`\nmake\n`echo \"${a[x]\\##it's}\"`\ncargo test",
+        ] {
+            assert_eq!(program(command), "cargo", "{command}");
+        }
+    }
+
+    #[test]
+    fn test_r3_s11_delim_backtick_param_escape_helper() {
+        for (src, part_before, part_after) in [
+            ("\\\\#a", ParamPart::AfterParam, ParamPart::Body),
+            ("\\\\\n#", ParamPart::AfterParam, ParamPart::AfterParam),
+            (
+                "\\\\#a",
+                ParamPart::Subscript {
+                    depth: 1,
+                    allow_pattern_op: true,
+                },
+                ParamPart::Subscript {
+                    depth: 1,
+                    allow_pattern_op: true,
+                },
+            ),
+        ] {
+            let mut cur = DelimCursor::new(src, 2, None);
+            let mut param = ParamState::new(true);
+            param.part = part_before;
+            let mut frame = DelimFrame {
+                kind: ShellKind::ParamBrace(param),
+                quote: None,
+                backtick: Some((0, false)),
+                word_start: true,
+            };
+            let mut delim = String::new();
+            step_delim_backtick_backslash(&mut cur, &mut frame, false, Some(false), &mut delim);
+            assert!(
+                matches!(frame.kind, ShellKind::ParamBrace(p) if p.part == part_after),
+                "{src:?}"
+            );
+        }
     }
 }
 
