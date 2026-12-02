@@ -307,7 +307,9 @@ fn show_flags_each_kind_of_rule_and_validate_names_what_is_missing() {
 
 #[test]
 fn configured_tasks_show_their_usage_and_validate_generate_inputs() {
-    let home = Home::with_pipeline(
+    let worker = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let home = Home::with_pipeline(&format!(
         r#"[pipeline]
 name = "notes"
 
@@ -315,6 +317,8 @@ name = "notes"
 provider = "google"
 model = "fixture-model"
 api_key_env = "RTK_TEST_NOTE_WORKER"
+base_url = "https://127.0.0.1:{}"
+timeout_secs = 1
 
 [task.draft-note]
 kind = "generate"
@@ -323,9 +327,17 @@ upstream = "fixture"
 [task.brief-note]
 kind = "summarize"
 "#,
-    );
+        worker.local_addr().unwrap().port(),
+    ));
+    let run = |args: &[&str]| {
+        let mut cmd = home.command(args);
+        cmd.env("RTK_TEST_NOTE_WORKER", "unused-fixture-value");
+        Home::run(cmd, Stdio::null())
+    };
     let usage = r#"rtk draft-note --spec "..." --reference <file> --target <file>"#;
-    let listing = home.ok(&["tasks", "list"]);
+    let result = run(&["tasks", "list"]);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let listing = result.stdout;
     let rows: Vec<_> = listing
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -346,32 +358,39 @@ kind = "summarize"
     let reference = home.write("reference.txt", "Meeting notes\n");
     let target_arg = target.to_str().unwrap();
     let reference_arg = reference.to_str().unwrap();
-    let missing_target = home.fails(&["draft-note"]);
-    assert!(
-        missing_target.contains("generate needs --target <file>"),
-        "{missing_target}"
-    );
-    let missing_reference = home.fails(&["draft-note", "--target", target_arg]);
-    assert!(
-        missing_reference.contains("generate refuses to run without --reference <file>"),
-        "{missing_reference}"
-    );
-    let missing_spec = home.fails(&[
-        "draft-note",
-        "--target",
-        target_arg,
-        "--reference",
-        reference_arg,
-    ]);
-    assert!(
-        missing_spec.contains(r#"generate needs --spec "...""#),
-        "{missing_spec}"
-    );
-    assert!(
-        missing_spec.contains(&format!("usage: {usage}")),
-        "{missing_spec}"
-    );
+    for (args, error) in [
+        (
+            &["draft-note"][..],
+            "generate needs --target <file>".to_owned(),
+        ),
+        (
+            &["draft-note", "--target", target_arg],
+            "generate refuses to run without --reference <file>".to_owned(),
+        ),
+        (
+            &[
+                "draft-note",
+                "--target",
+                target_arg,
+                "--reference",
+                reference_arg,
+            ],
+            format!("generate needs --spec \"...\"\nusage: {usage}"),
+        ),
+    ] {
+        let out = run(args);
+        assert!(
+            out.code.is_some_and(|code| code != 0),
+            "{args:?}: {}",
+            out.stdout
+        );
+        assert!(out.stderr.contains(&error), "{args:?}: {}", out.stderr);
+    }
     assert!(!target.exists());
+    assert_eq!(
+        worker.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
