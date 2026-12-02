@@ -200,17 +200,34 @@ fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn byte_after_continuations(bytes: &[u8], i: usize) -> Option<(u8, usize)> {
+    let next = skip_continuations(bytes, i);
+    bytes.get(next).map(|&b| (b, next + 1))
+}
+
+fn dollar_quote(bytes: &[u8], i: usize) -> Option<(QuoteKind, usize)> {
+    if bytes.get(i) != Some(&b'$') {
+        return None;
+    }
+    match byte_after_continuations(bytes, i + 1) {
+        Some((b'\'', next)) => Some((QuoteKind::AnsiC, next)),
+        Some((b'"', next)) => Some((QuoteKind::Double, next)),
+        _ => None,
+    }
+}
+
 fn step_back_continuations(bytes: &[u8], mut pos: usize, floor: usize) -> usize {
-    while pos >= floor + 2 && bytes[pos - 1] == b'\n' && bytes[pos - 2] == b'\\' {
-        let mut slashes = 0usize;
-        while pos >= floor + 2 + slashes && bytes[pos - 2 - slashes] == b'\\' {
-            slashes += 1;
-        }
-        if slashes % 2 == 1 {
-            pos -= 2;
-        } else {
-            break;
-        }
+    while pos >= floor + 2
+        && bytes[pos - 1] == b'\n'
+        && bytes[floor..pos - 1]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            % 2
+            == 1
+    {
+        pos -= 2;
     }
     pos
 }
@@ -234,7 +251,7 @@ fn optional_fd_start(bytes: &[u8], op: usize, copied: usize) -> usize {
     if fd == 0 {
         return 0;
     }
-    let before = step_back_continuations(bytes, fd, 0);
+    let before = step_back_continuations(bytes, fd, copied);
     if before == 0 || is_shell_boundary(bytes[before - 1]) {
         fd
     } else {
@@ -250,31 +267,41 @@ fn push_substitution(
     word_start: bool,
     frames: &mut Vec<HeredocFrame>,
 ) -> Option<usize> {
-    if bytes[i..].starts_with(b"$((") {
-        frames.push(HeredocFrame::new(HeredocKind::Arith { paren_depth: 2 }));
-        return Some(3);
-    }
-    if bytes[i..].starts_with(b"${") {
-        frames.push(HeredocFrame::new(HeredocKind::ParamBrace));
-        return Some(2);
-    }
-    if bytes[i..].starts_with(b"$(")
-        || (allow_bare && (bytes[i..].starts_with(b"<(") || bytes[i..].starts_with(b">(")))
-    {
-        frames.push(HeredocFrame::new(HeredocKind::CommandSub {
-            paren_depth: 1,
-        }));
-        return Some(2);
-    }
-    if allow_bare && word_start && bytes[i..].starts_with(b"((") {
-        frames.push(HeredocFrame::new(HeredocKind::Arith { paren_depth: 2 }));
-        return Some(2);
-    }
     if bytes[i] == b'`' {
         frames.push(HeredocFrame::new(HeredocKind::Backtick { in_double }));
-        return Some(1);
+        return Some(i + 1);
     }
-    None
+    if !matches!(bytes[i], b'$' | b'<' | b'>' | b'(') {
+        return None;
+    }
+    match (bytes[i], byte_after_continuations(bytes, i + 1)) {
+        (b'$', Some((b'(', p1))) => {
+            if let Some((b'(', p2)) = byte_after_continuations(bytes, p1) {
+                frames.push(HeredocFrame::new(HeredocKind::Arith { paren_depth: 2 }));
+                Some(p2)
+            } else {
+                frames.push(HeredocFrame::new(HeredocKind::CommandSub {
+                    paren_depth: 1,
+                }));
+                Some(p1)
+            }
+        }
+        (b'$', Some((b'{', p1))) => {
+            frames.push(HeredocFrame::new(HeredocKind::ParamBrace));
+            Some(p1)
+        }
+        (b'<' | b'>', Some((b'(', p1))) if allow_bare => {
+            frames.push(HeredocFrame::new(HeredocKind::CommandSub {
+                paren_depth: 1,
+            }));
+            Some(p1)
+        }
+        (b'(', Some((b'(', p1))) if allow_bare && word_start => {
+            frames.push(HeredocFrame::new(HeredocKind::Arith { paren_depth: 2 }));
+            Some(p1)
+        }
+        _ => None,
+    }
 }
 
 fn step_paren(frames: &mut Vec<HeredocFrame>, top: usize, b: u8) -> bool {
@@ -349,10 +376,10 @@ impl<'a> HeredocScanner<'a> {
                 self.word_start = false;
             }
             QuoteKind::Double => {
-                if let Some(step) =
+                if let Some(next) =
                     push_substitution(self.bytes, self.i, true, false, false, &mut self.frames)
                 {
-                    self.i += step;
+                    self.i = next;
                     self.word_start = true;
                     return;
                 }
@@ -381,17 +408,17 @@ impl<'a> HeredocScanner<'a> {
     }
 
     fn step_nested_expansion(&mut self, top: usize, kind: HeredocKind, b: u8) {
-        if let Some(step) =
+        if let Some(next) =
             push_substitution(self.bytes, self.i, false, false, false, &mut self.frames)
         {
-            self.i += step;
+            self.i = next;
             self.word_start = true;
             return;
         }
         if kind == HeredocKind::ParamBrace {
-            if self.bytes[self.i..].starts_with(b"$'") {
-                self.frames[top].quote = Some(QuoteKind::AnsiC);
-                self.i += 2;
+            if let Some((quote, next)) = dollar_quote(self.bytes, self.i) {
+                self.frames[top].quote = Some(quote);
+                self.i = next;
             } else if matches!(b, b'\'' | b'"') {
                 self.frames[top].quote = Some(if b == b'\'' {
                     QuoteKind::Single
@@ -524,7 +551,7 @@ impl<'a> HeredocScanner<'a> {
             if b == b'<' && self.try_consume_heredoc(top) {
                 continue;
             }
-            if let Some(step) = push_substitution(
+            if let Some(next) = push_substitution(
                 self.bytes,
                 self.i,
                 false,
@@ -532,15 +559,15 @@ impl<'a> HeredocScanner<'a> {
                 self.word_start,
                 &mut self.frames,
             ) {
-                self.i += step;
+                self.i = next;
                 self.word_start = true;
                 continue;
             }
             let popped = step_paren(&mut self.frames, top, b);
-            if self.bytes[self.i..].starts_with(b"$'") {
-                self.frames[top].quote = Some(QuoteKind::AnsiC);
+            if let Some((quote, next)) = dollar_quote(self.bytes, self.i) {
+                self.frames[top].quote = Some(quote);
                 self.word_start = false;
-                self.i += 2;
+                self.i = next;
                 continue;
             }
             if matches!(b, b'\'' | b'"') {
@@ -565,7 +592,7 @@ impl<'a> HeredocScanner<'a> {
 /// header lines intact, so a heredoc body line never names the call's program
 /// when the heredoc's own command is `cd` or absent.
 fn blank_heredoc_bodies(command: &str) -> std::borrow::Cow<'_, str> {
-    if !command.contains("<<") {
+    if !command.contains("<<") && !command.contains("<\\\n") {
         return std::borrow::Cow::Borrowed(command);
     }
     std::borrow::Cow::Owned(HeredocScanner::new(command).scan())
@@ -644,16 +671,10 @@ fn read_heredoc_delimiter(command: &str, mut i: usize) -> (Option<String>, usize
                 if c.is_ascii() && is_shell_boundary(c as u8) {
                     break;
                 }
-                if bytes[i..].starts_with(b"$'") {
-                    q = Some(QuoteKind::AnsiC);
+                if let Some((quote, next)) = dollar_quote(bytes, i) {
+                    q = Some(quote);
                     quoted = true;
-                    i += 2;
-                    continue;
-                }
-                if bytes[i..].starts_with(b"$\"") {
-                    q = Some(QuoteKind::Double);
-                    quoted = true;
-                    i += 2;
+                    i = next;
                     continue;
                 }
                 match c {
@@ -701,12 +722,12 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
     let hooked = (!unattestable_either_reading(command, ShellDialect::Posix))
         .then(|| rewrite_command_precompiled(command, excluded, prefixes))
         .flatten();
-    let marker = unused_substitution_marker(&stripped, hooked.as_deref());
-    let blank = |text: &str| blank_substitutions_with_marker(&blank_comments(text).code, &marker);
-    let hooked = hooked.map(|whole| blank(&whole).0);
     // Split the text the rewrite split, its line continuations collapsed as bash
     // joins the lines, whether or not the hook rewrites it.
     let collapsed = collapse_line_continuations(&stripped);
+    let marker = unused_substitution_marker(&collapsed, hooked.as_deref());
+    let blank = |text: &str| blank_substitutions_with_marker(&blank_comments(text).code, &marker);
+    let hooked = hooked.map(|whole| blank(&whole).0);
     let (blanked, saw_subst) = blank(&collapsed);
     let code = collapse_line_continuations(&blanked);
     let parts = split_for_permissions(&code);
@@ -1991,6 +2012,110 @@ mod tests {
             ),
             "cargo"
         );
+    }
+
+    #[test]
+    fn test_heredoc_fd_stops_at_comment_and_delimiter_boundaries() {
+        assert_eq!(
+            program("# comment\\\n2<<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(program("#\\\n2<<EOF\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(
+            program("cd <<'EOF\\'\nhello\nEOF\\\n2<<BAR\nmake\nBAR\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("cat <<'EOF\\'\nhello\nEOF\\\n2<<BAR\nmake\nBAR\n"),
+            "cat  \n \n"
+        );
+        assert_eq!(program("foo\\\n2<<EOF\nmake\nEOF\ncargo test"), "foo2");
+        assert_eq!(program("cd x <\\\n<EOF\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(
+            program("cd x <\\\n<-EOF\n\tmake\n\tEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(step_back_continuations(b"a\\\\\n", 4, 0), 4);
+    }
+
+    #[test]
+    fn test_heredoc_continuations_inside_sigils_and_prefixes() {
+        assert_eq!(program("<<$\\\n'E\\x4fF'\nmake\nEOF\ncargo test"), "cargo");
+        assert_eq!(
+            program("<<$\\\n\"E\\\"OF\"\nmake\nE\"OF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(program("<<$\\\nEOF\nmake\n$EOF\ncargo test"), "cargo");
+        assert_eq!(program("X=$\\\n{v#<<EOF}\ncargo test"), "cargo");
+        assert_eq!(program("X=\"$\\\n{v#<<EOF}\"\ncargo test"), "cargo");
+        assert_eq!(program("X=${v#$\\\n'}<<EOF'}\ncargo test"), "cargo");
+        assert_eq!(program("X=${v#$\\\n\"a}<<EOF\"}\ncargo test"), "cargo");
+        assert_eq!(
+            program("X=${v#$\\\n(cat <<EOF\nmake\nEOF\n)}\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(program("X=$\\\n(( 1 << 2 ))\ncargo test"), "cargo");
+        assert_eq!(program("X=$\\\n(\\\n( 1 << 2 ))\ncargo test"), "cargo");
+        assert_eq!(program("X=$(\\\n( 1 << 2 ))\ncargo test"), "cargo");
+        assert_eq!(program("X=\"$\\\n(\\\n( 1 << 2 ))\"\ncargo test"), "cargo");
+        assert_eq!(program("(\\\n( x=1 << 2 ))\ncargo test"), "cargo");
+        assert_eq!(
+            blank_heredoc_bodies("(\\\n( a << 2 ))\ncargo test"),
+            "(\\\n( a << 2 ))\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("( (cat <<EOF\nmake\nEOF\n) )\ncargo test"),
+            "( (cat  \n) )\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("(\\\n (cat <<EOF\nmake\nEOF\n) )\ncargo test"),
+            "(\\\n (cat  \n) )\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("( (( 1 << 2 )) )\ncargo test"),
+            "( (( 1 << 2 )) )\ncargo test"
+        );
+        assert_eq!(program("( (( x=1 << 2 )) )\ncargo test"), "cargo");
+        assert_eq!(
+            blank_heredoc_bodies("X=$\\\n'a\\'<<EOF'\ncargo test"),
+            "X=$\\\n'a\\'<<EOF'\ncargo test"
+        );
+        assert_eq!(
+            program("X=$\\\n'a\\\\' <<EOF\nmake\nEOF\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(program("X=$\\\n\"a\\\"<<EOF\"\ncargo test"), "cargo");
+        assert_eq!(
+            program("cd <<OUTER $\\\n(cat <<INNER\ninner\nINNER\n)\nouter\nOUTER\ncargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("diff <\\\n(cat <<EOF\nmake\nEOF\n) b\ncargo test"),
+            "diff <\\\n(cat  \n) b\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("tee >\\\n(cat <<EOF\nmake\nEOF\n)\ncargo test"),
+            "tee >\\\n(cat  \n)\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("<<EOF\nmake\nEOF\necho $\\\n"),
+            " \necho $\\\n"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("<<EOF\nmake\nEOF\necho <"),
+            " \necho <"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("<<EOF\nmake\nEOF\necho ("),
+            " \necho ("
+        );
+    }
+
+    #[test]
+    fn test_unused_substitution_marker_and_collapsed_collision() {
+        assert_eq!(program("…\\\n_ $(pwd)"), "…_");
+        assert_eq!(unused_substitution_marker("…", Some("…_")), "…__");
+        assert_eq!(unused_substitution_marker("ok", Some("…")), "…_");
     }
 
     #[test]
