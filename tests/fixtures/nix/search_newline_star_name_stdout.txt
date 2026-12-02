@@ -1,0 +1,6 @@
+* packages.x86_64-linux.a
+* b (1)
+  newline star attr
+
+* packages.x86_64-linux.zz (1)
+  after

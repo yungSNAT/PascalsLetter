@@ -400,7 +400,7 @@ const MAX_FORWARDED_STDERR_LINES: usize = CAP_WARNINGS;
 /// read is worse than the lines (`curl_cmd` declines the same way). And a result that is not
 /// actually smaller, since the note and the hint cost bytes of their own -- rtk emits no more
 /// than the command it stands in front of, on either stream.
-fn forwarded_stderr<'a>(
+pub(crate) fn forwarded_stderr<'a>(
     stderr: &'a str,
     exit_code: i32,
     shown_stdout: &str,
