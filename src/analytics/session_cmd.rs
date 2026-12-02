@@ -330,6 +330,31 @@ fn escape_end(src: &str, i: usize) -> (usize, bool) {
     }
 }
 
+fn is_backtick_escape(bytes: &[u8], i: usize, in_double: bool) -> bool {
+    bytes[i] == b'\\'
+        && bytes.get(i + 1).is_some_and(|&next| {
+            matches!(next, b'`' | b'\\' | b'$' | b'\n') || (in_double && next == b'"')
+        })
+}
+
+fn comment_end(src: &str, bytes: &[u8], start: usize, kind: HeredocKind) -> usize {
+    if let HeredocKind::Backtick { in_double } = kind {
+        let mut i = start + 1;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\n' || b == b'`' {
+                return i;
+            }
+            i += if is_backtick_escape(bytes, i, in_double) {
+                2
+            } else {
+                1
+            };
+        }
+        return bytes.len();
+    }
+    src[start..].find('\n').map_or(src.len(), |n| start + n)
+}
+
 struct HeredocScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -392,6 +417,13 @@ impl<'a> HeredocScanner<'a> {
         }
         match q {
             QuoteKind::Single => {
+                if let HeredocKind::Backtick { in_double } = self.frames[top].kind
+                    && is_backtick_escape(self.bytes, self.i, in_double)
+                {
+                    self.i += 2;
+                    self.word_start = false;
+                    return;
+                }
                 if b == b'\'' {
                     self.frames[top].quote = None;
                 }
@@ -532,9 +564,7 @@ impl<'a> HeredocScanner<'a> {
 
     fn step_code(&mut self, top: usize, kind: HeredocKind, b: u8) {
         if b == b'#' && self.word_start {
-            self.i = self.src[self.i..]
-                .find('\n')
-                .map_or(self.src.len(), |n| self.i + n);
+            self.i = comment_end(self.src, self.bytes, self.i, kind);
             return;
         }
         if b == b'\n' {
@@ -794,11 +824,7 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
 fn substitution_span_end(bytes: &[u8], i: usize, double: bool) -> Option<usize> {
     match bytes[i] {
         b'`' => Some(backtick_end(bytes, i)),
-        b'$' => match byte_after_continuations(bytes, i + 1) {
-            Some((b'{', next)) => Some(param_brace_end(bytes, next)),
-            Some((b'(', _)) => Some(substitution_end(bytes, i)),
-            _ => None,
-        },
+        b'$' => dollar_expansion_end(bytes, i, true),
         b'<' | b'>' if !double => match byte_after_continuations(bytes, i + 1) {
             Some((b'(', _)) => Some(substitution_end(bytes, i)),
             _ => None,
@@ -1897,6 +1923,44 @@ mod tests {
             program("X=\"$(cat <<'EOF'\nmake\nEOF\n)\"\ncargo test"),
             "cargo"
         );
+    }
+
+    #[test]
+    fn test_heredoc_backtick_single_quote_escapes_and_comments() {
+        for command in [
+            "X=`echo '\\`'`\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=\"`echo '\\`'`\"\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=\"`echo '\\\"\\`'`\"\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=`echo '\\\"'`\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=`echo '\\\\'`\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=`echo '\\$'`\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=`echo '\\\n\\`'`\n<<'EOF'\nmake\nEOF\ncargo test",
+            "X=`echo '\\'`\n<<'EOF'\nmake\nEOF\ncargo test",
+            "cd <<'EOF' `echo hi # `\nmake\nEOF\ncargo test",
+            "cd <<'EOF' `echo hi # \\` still comment `\nmake\nEOF\ncargo test",
+            "cd <<'EOF' `echo hi # \\\\`\nmake\nEOF\ncargo test",
+            "cd <<'EOF' \"`echo hi # \\\" `\"\nmake\nEOF\ncargo test",
+            "cd <<'EOF' `echo hi # comment\necho ok`\nmake\nEOF\ncargo test",
+        ] {
+            assert_eq!(program(command), "cargo", "{command}");
+        }
+        assert_eq!(
+            blank_heredoc_bodies("X=`echo '\\`'`\n<<'EOF'\nmake\nEOF\ncargo test"),
+            "X=`echo '\\`'`\n \ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("X=`echo '\\' && cat <<'EOF'\nmake\nEOF\n`\ncargo test"),
+            "X=`echo '\\' && cat  \n`\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("cat <<'EOF' `echo hi # `\nmake\nEOF\ncargo test"),
+            "cat   `echo hi # `\ncargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("cat <<'EOF' `echo hi # unclosed"),
+            "cat   `echo hi # unclosed"
+        );
+        assert_eq!(blank_heredoc_bodies("X=`echo 'a\\"), "X=`echo 'a\\");
     }
 
     #[test]
