@@ -10,6 +10,7 @@
 - `local_llm.rs` (`rtk smart`) uses `core/filter` for heuristic file summarization
 - `format_cmd.rs` is a cross-ecosystem dispatcher: auto-detects and routes to `prettier_cmd` or `ruff_cmd` (black is handled inline, not as a separate module)
 - `summary.rs` executes argv directly before summarizing output. Shell-specific syntax requires `--shell <name> '<script>'`; it never guesses from `$SHELL`.
+- `nix_cmd.rs` filters `nix search` stdout to one line per package (first 20 results with a lower-bound/recall hint when truncated, failed, or near `RAW_CAP`) and forwards stderr (whole on failure or when short, capped with a recall hint otherwise). Every other `nix` subcommand and searches with `--json`, `-v`/`--verbose`, `--debug`, `--debugger`, `--log-format`, `--trace-function-calls`, or help/version flags pass through; `run` restores `--`, classifies 1-value and 2-value flags via `core/arg_tokenizer`, and captures stdout raw without terminal-control collapsing so `\r` inside names/descriptions is preserved and normalized safely.
 
 ## Cross-command
 

@@ -9,6 +9,9 @@
 
 mod common;
 
+use std::fs::File;
+use std::process::{Output, Stdio};
+
 fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/nix/{name}", env!("CARGO_MANIFEST_DIR"))
 }
@@ -21,38 +24,70 @@ fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
 
-/// Runs `rtk nix <args>` against a stub that replays, by its arguments, the
-/// first branch that matches:
-/// - first `build`: a failed build's log on stderr, exit 1;
-/// - first `-v`: the `^jq` results on stdout, progress and a no-match error
-///   on stderr, exit 1;
-/// - third `nomatch`: progress and a no-match error on stderr, exit 1;
-/// - third `everything`: one JSON line of 11 MiB on stdout;
-/// - second `-f`: its stdin on stdout (`nix search -f - …`);
-/// - any `--json`: a dirty flake's JSON on stdout, its warning on stderr;
-/// - otherwise the `^jq` results on stdout, the warning on stderr.
-///
-/// `stdin` is written to rtk's stdin.
-fn rtk_nix(args: &[&str], stdin: &str) -> std::process::Output {
-    rtk_nix_with(&[], args, stdin)
+struct StubRun {
+    output: Output,
+    argv: Vec<String>,
 }
 
-fn rtk_nix_with(root_flags: &[&str], args: &[&str], stdin: &str) -> std::process::Output {
+/// Runs `rtk nix <args>` against a stub that records its received argv and
+/// replays real nix output (via `RTK_NIX_FIXTURE`, or by matching arguments).
+fn rtk_nix(args: &[&str], stdin: &str) -> Output {
+    rtk_nix_run(&[], args, stdin, None, None, Stdio::piped()).output
+}
+
+fn rtk_nix_with(root_flags: &[&str], args: &[&str], stdin: &str) -> Output {
+    rtk_nix_run(root_flags, args, stdin, None, None, Stdio::piped()).output
+}
+
+fn rtk_nix_captured(args: &[&str], raw_stdout: Option<&str>, stdout_mode: Stdio) -> StubRun {
+    rtk_nix_run(&[], args, "", raw_stdout, None, stdout_mode)
+}
+
+fn rtk_nix_run(
+    root_flags: &[&str],
+    args: &[&str],
+    stdin: &str,
+    raw_stdout: Option<&str>,
+    raw_stderr: Option<&str>,
+    stdout_mode: Stdio,
+) -> StubRun {
     let dir = common::tempdir();
     let stub = dir.path().join("nix");
+    let argv_file = dir.path().join("argv.txt");
     std::fs::write(
         &stub,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = build ]; then cat {build} >&2; exit 1; fi\n\
+             printf '%s\\n' \"$@\" > {argv}\n\
+             if [ -n \"$RTK_NIX_FIXTURE\" ]; then\n\
+             \x20 cat \"$RTK_NIX_FIXTURE\"\n\
+             \x20 if [ -n \"$RTK_NIX_STDERR\" ]; then cat \"$RTK_NIX_STDERR\" >&2; fi\n\
+             \x20 exit 0\n\
+             fi\n\
+             for a in \"$@\"; do\n\
+             \x20 if [ \"$a\" = build ]; then cat {build} >&2; exit 1; fi\n\
+             \x20 if [ \"$a\" = --help ]; then printf 'Usage: nix [OPTIONS] COMMAND\\n'; exit 0; fi\n\
+             \x20 if [ \"$a\" = -h ]; then printf 'error: unrecognised flag -h\\n' >&2; exit 1; fi\n\
+             done\n\
              if [ \"$1\" = -v ]; then cat {jq}; cat {progress} >&2; exit 1; fi\n\
              if [ \"$3\" = nomatch ]; then cat {progress} >&2; exit 1; fi\n\
              if [ \"$3\" = everything ]; then printf '{{\"a\":\"'; head -c 11534336 /dev/zero | tr '\\0' x; printf '\"}}\\n'; exit 0; fi\n\
-             if [ \"$2\" = -f ]; then cat; exit 0; fi\n\
+             if [ \"$2\" = -f ] && [ \"$3\" = - ]; then cat; exit 0; fi\n\
+             seen_dd=0\n\
+             prev=''\n\
+             skip=0\n\
              for a in \"$@\"; do\n\
-             \x20 if [ \"$a\" = --json ]; then cat {json}; cat {warning} >&2; exit 0; fi\n\
+             \x20 if [ \"$skip\" -gt 0 ]; then skip=$((skip - 1)); continue; fi\n\
+             \x20 if [ \"$seen_dd\" -eq 0 ] && [ \"$a\" = -- ]; then seen_dd=1; continue; fi\n\
+             \x20 if [ \"$seen_dd\" -eq 0 ]; then\n\
+             \x20   case \"$a\" in\n\
+             \x20     --option|--override-input) skip=2; continue ;;\n\
+             \x20     --json) cat {json}; cat {warning} >&2; exit 0 ;;\n\
+             \x20   esac\n\
+             \x20 fi\n\
              done\n\
              cat {jq}; cat {warning} >&2\n",
+            argv = shell_quote(&argv_file.display().to_string()),
             build = shell_quote(&fixture("build_fail_stderr.txt")),
             jq = shell_quote(&fixture("search_jq_stdout.txt")),
             json = shell_quote(&fixture("search_dirty_flake_json_stdout.json")),
@@ -70,20 +105,46 @@ fn rtk_nix_with(root_flags: &[&str], args: &[&str], stdin: &str) -> std::process
         dir.path().display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut child = common::rtk_command()
-        .env("PATH", path)
-        .current_dir(dir.path())
+    let mut cmd = common::rtk_command();
+    cmd.env("PATH", path).current_dir(dir.path());
+    if let Some(raw) = raw_stdout {
+        let raw_file = dir.path().join("raw_stdout.txt");
+        std::fs::write(&raw_file, raw).expect("write raw stdout fixture");
+        cmd.env("RTK_NIX_FIXTURE", raw_file);
+    }
+    if let Some(err) = raw_stderr {
+        let err_file = dir.path().join("raw_stderr.txt");
+        std::fs::write(&err_file, err).expect("write raw stderr fixture");
+        cmd.env("RTK_NIX_STDERR", err_file);
+    }
+    let mut child = cmd
         .args(root_flags)
         .arg("nix")
         .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(stdout_mode)
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn rtk");
     std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes())
         .expect("write stdin");
-    child.wait_with_output().expect("wait rtk")
+    let output = child.wait_with_output().expect("wait rtk");
+    let argv = std::fs::read_to_string(&argv_file)
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    StubRun { output, argv }
+}
+
+fn rewrite(cmd: &str) -> (Option<i32>, String) {
+    let out = common::rtk_command()
+        .env("LC_ALL", "C")
+        .args(["rewrite", cmd])
+        .output()
+        .expect("rtk rewrite");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    )
 }
 
 #[test]
@@ -173,4 +234,179 @@ fn search_is_filtered_everything_else_passes_through() {
         stderr.contains("Running: nix search nixpkgs '^jq'"),
         "{stderr}"
     );
+
+    // Leading `--` and global `--` are restored for nix, and `--json` past `--`
+    // is a search term rather than a pass-through flag.
+    let run = rtk_nix_captured(&["--", "search", "nixpkgs", "^jq"], None, Stdio::piped());
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(run.argv, vec!["--", "search", "nixpkgs", "^jq"]);
+    assert!(
+        String::from_utf8_lossy(&run.output.stdout).starts_with("Nix: 24 results (showing 20)\n")
+    );
+
+    let run = rtk_nix_captured(
+        &["--offline", "--", "search", "nixpkgs", "--json"],
+        None,
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(
+        run.argv,
+        vec!["--offline", "--", "search", "nixpkgs", "--json"]
+    );
+    assert!(
+        String::from_utf8_lossy(&run.output.stdout).starts_with("Nix: 24 results (showing 20)\n")
+    );
+
+    let run = rtk_nix_captured(&["--", "build", "nixpkgs#hello"], None, Stdio::piped());
+    assert_eq!(run.output.status.code(), Some(1));
+    assert_eq!(run.argv, vec!["--", "build", "nixpkgs#hello"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run.output.stderr),
+        read("build_fail_stderr.txt")
+    );
+
+    // Value-taking flags before subcommand and 2-value flags with `--json` in
+    // the second slot route accurately.
+    let run = rtk_nix_captured(&["-f", "search", "build"], None, Stdio::piped());
+    assert_eq!(run.output.status.code(), Some(1));
+    assert_eq!(run.argv, vec!["-f", "search", "build"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run.output.stderr),
+        read("build_fail_stderr.txt")
+    );
+
+    let run = rtk_nix_captured(
+        &[
+            "search",
+            "--option",
+            "extra-substituters",
+            "--json",
+            "nixpkgs",
+            "^jq",
+        ],
+        None,
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&run.output.stdout).starts_with("Nix: 24 results (showing 20)\n")
+    );
+
+    // Help flags pass through verbatim with native output and exit status.
+    let run = rtk_nix_captured(&["--help"], None, Stdio::piped());
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(run.argv, vec!["--help"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run.output.stdout),
+        "Usage: nix [OPTIONS] COMMAND\n"
+    );
+
+    let run = rtk_nix_captured(&["search", "--help"], None, Stdio::piped());
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(run.argv, vec!["search", "--help"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run.output.stdout),
+        "Usage: nix [OPTIONS] COMMAND\n"
+    );
+
+    let run = rtk_nix_captured(&["search", "-h"], None, Stdio::piped());
+    assert_eq!(run.output.status.code(), Some(1));
+    assert_eq!(run.argv, vec!["search", "-h"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run.output.stderr),
+        "error: unrecognised flag -h\n"
+    );
+
+    // End-to-end raw capture preserves literal `\r` in names and descriptions
+    // when compacted (combined with jq entries so the savings guard keeps the
+    // filtered view instead of falling back to short raw output).
+    let cr_combined = format!(
+        "{}\n{}\n{}",
+        read("search_cr_and_blank_descriptions_stdout.txt"),
+        read("search_newline_and_cr_names_stdout.txt"),
+        read("search_jq_stdout.txt"),
+    );
+    let run = rtk_nix_captured(
+        &["search", "nixpkgs", "cr"],
+        Some(&cr_combined),
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    let cr_stdout = String::from_utf8_lossy(&run.output.stdout);
+    assert!(
+        cr_stdout.starts_with(
+            "Nix: 30 results (showing 20)\n\
+             packages.x86_64-linux.a-cr (1) - first part second part\n\
+             packages.x86_64-linux.b-ws (1)\n\
+             packages.x86_64-linux.c-plain (1) - plain\n\
+             packages.x86_64-linux.a b (1) - newline attr\n\
+             packages.x86_64-linux.c d (1) - cr attr\n\
+             packages.x86_64-linux.zz (1) - after\n"
+        ),
+        "{cr_stdout}"
+    );
+    assert!(
+        cr_stdout.contains("\n… +10 more, refine the query\n"),
+        "{cr_stdout}"
+    );
+
+    // Long stderr on a successful search is capped with a nix-stderr recall hint.
+    let long_stderr: String = (0..40)
+        .map(|i| format!("warning: noisy evaluation trace line {i:02} padding text\n"))
+        .collect();
+    let run = rtk_nix_run(
+        &[],
+        &["search", "nixpkgs", "^jq"],
+        "",
+        Some(&read("search_jq_stdout.txt")),
+        Some(&long_stderr),
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    let capped_err = String::from_utf8_lossy(&run.output.stderr);
+    assert!(
+        capped_err.contains("earlier stderr lines not shown)"),
+        "{capped_err}"
+    );
+    assert!(capped_err.contains("rtk recall "), "{capped_err}");
+
+    // Redirecting stdout to a file writes nix's raw output, uncut (`runs_its_namesake`).
+    let out_dir = common::tempdir();
+    let target = out_dir.path().join("packages.txt");
+    let run = rtk_nix_captured(
+        &["search", "nixpkgs", "^jq"],
+        None,
+        Stdio::from(File::create(&target).expect("create target file")),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read packages.txt"),
+        read("search_jq_stdout.txt")
+    );
+
+    // `rtk rewrite` routes `nix search` forms and leaves other `nix` commands alone.
+    for cmd in [
+        "nix search nixpkgs jq",
+        "nix --offline search nixpkgs jq",
+        "nix -- search nixpkgs jq",
+        "nix --offline -- search nixpkgs jq",
+        "nix -f flake.nix search jq",
+        "nix --option sandbox false search nixpkgs jq",
+    ] {
+        let (code, rewritten) = rewrite(cmd);
+        assert!(matches!(code, Some(0) | Some(3)), "{cmd}: {code:?}");
+        assert_eq!(rewritten, format!("rtk {cmd}"), "{cmd}");
+    }
+    for cmd in [
+        "nix build nixpkgs#hello",
+        "nix eval --expr 1",
+        "nix -f search build",
+        "nix -- --offline search nixpkgs jq",
+        "nix --option sandbox search build",
+    ] {
+        let (code, rewritten) = rewrite(cmd);
+        assert_eq!(code, Some(1), "{cmd}");
+        assert_eq!(rewritten, "", "{cmd}");
+    }
 }

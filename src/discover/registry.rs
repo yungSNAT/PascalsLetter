@@ -3,6 +3,7 @@
 // A tool's flag grammar lives with its filter, next to the `run` grammar defined as its superset,
 // so discover borrows golangci-lint's table from `cmds` rather than moving it into `core`.
 use crate::cmds::go::golangci_cmd;
+use crate::cmds::system::nix_cmd;
 use crate::cmds::system::search::{Engine, is_bare_file_list};
 use crate::core::arg_tokenizer::{self, Dialect, TokenKind as ArgTokenKind, ValueSpec};
 use crate::core::utils::composer_bin_dirs;
@@ -261,6 +262,8 @@ pub fn classify_command(cmd: &str) -> Classification {
         };
     // Match on the canonical Cargo command, but emit the original shell text when rewriting.
     let cmd_normalized = normalize_cargo_command(&cmd_normalized);
+    // Match on the canonical Nix subcommand while keeping global flags and `--` on rewrite.
+    let cmd_normalized = normalize_nix_command(&cmd_normalized);
     let cmd_clean = cmd_normalized.as_str();
 
     // Exclude cat/head/tail with redirect operators — these are writes, not reads (#315)
@@ -514,6 +517,27 @@ fn normalize_cargo_command(cmd: &str) -> String {
             let (word, offset) = (raw_words[index + 1], starts[index + 1]);
             return format!("cargo {}{}", command.as_str(), &cmd[offset + word.len()..]);
         }
+    }
+    cmd.to_owned()
+}
+
+fn normalize_nix_command(cmd: &str) -> String {
+    if cmd
+        .strip_prefix("nix")
+        .is_some_and(|tail| tail.starts_with(' '))
+    {
+        let (raw_words, starts) = words_and_spans(cmd);
+        let words: Vec<_> = raw_words[1..]
+            .iter()
+            .map(|word| resolve_word_text(word, false))
+            .collect();
+        return match nix_cmd::nix_operation_with_index(&words) {
+            Some((op, index)) if !op.starts_with('-') => {
+                let (word, offset) = (raw_words[index + 1], starts[index + 1]);
+                format!("nix {op}{}", &cmd[offset + word.len()..])
+            }
+            _ => "nix".to_owned(),
+        };
     }
     cmd.to_owned()
 }
@@ -2399,6 +2423,9 @@ fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
     );
     if rtk_equivalent == "rtk cargo" {
         return normalize_cargo_command(&normalized);
+    }
+    if rtk_equivalent == "rtk nix" {
+        return normalize_nix_command(&normalized);
     }
     RULES
         .iter()
@@ -4447,6 +4474,12 @@ mod tests {
             "nix --offline search nixpkgs jq",
             "nix -L search nixpkgs jq",
             "nix search nixpkgs jq",
+            "nix -- search nixpkgs jq",
+            "nix --offline -- search nixpkgs jq",
+            "nix -- search nixpkgs --json",
+            "nix -f flake.nix search jq",
+            "nix --option sandbox false search nixpkgs jq",
+            "nix --override-input nixpkgs path:/tmp search jq",
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(command, &[]),
@@ -4459,7 +4492,13 @@ mod tests {
             "nix eval --expr 1",
             "nix flake show",
             "nix searchx",
-            "nix -- search nixpkgs jq",
+            "nix -- --offline search nixpkgs jq",
+            "nix -f search build",
+            "nix -e search build",
+            "nix -I search build",
+            "nix --eval-store search build",
+            "nix --option extra-substituters search build",
+            "nix -e search",
             "nix shell nixpkgs#cargo -c cargo build",
         ] {
             assert_eq!(
@@ -4468,6 +4507,43 @@ mod tests {
                 "{command} must not be rewritten"
             );
         }
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "nix --offline -- search nixpkgs jq",
+                &["nix search".to_string()],
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git status", &["nix search".to_string()]),
+            Some("rtk git status".to_string())
+        );
+    }
+
+    #[test]
+    fn test_classify_nix_search_reports_subcmd_savings() {
+        for command in [
+            "nix search nixpkgs jq",
+            "nix --offline search nixpkgs jq",
+            "nix -- search nixpkgs jq",
+            "nix --offline -- search nixpkgs jq",
+            "nix -f flake.nix search jq",
+        ] {
+            assert_eq!(
+                classify_command(command),
+                Classification::Supported {
+                    rtk_equivalent: "rtk nix",
+                    category: "Infra",
+                    estimated_savings_pct: 90.0,
+                    status: RtkStatus::Existing,
+                },
+                "{command}"
+            );
+        }
+        assert!(matches!(
+            classify_command("nix -f search build"),
+            Classification::Unsupported { .. }
+        ));
     }
 
     #[test]

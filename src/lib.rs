@@ -4157,6 +4157,7 @@ fn runs_its_namesake(cmd: &Commands) -> bool {
                 | Commands::Ctest { .. }
                 | Commands::GolangciLint { .. }
                 | Commands::Docker { .. }
+                | Commands::Nix { .. }
         ),
     }
 }
@@ -4302,6 +4303,8 @@ mod tests {
         assert!(namesake(&["rtk", "oc", "logs", "p", "-c", "c"]));
         assert!(!namesake(&["rtk", "kubectl", "pods"]));
         assert!(!namesake(&["rtk", "oc", "services"]));
+        assert!(namesake(&["rtk", "nix", "search", "nixpkgs", "jq"]));
+        assert!(namesake(&["rtk", "nix", "build", "nixpkgs#hello"]));
     }
 
     #[test]
