@@ -306,6 +306,75 @@ fn show_flags_each_kind_of_rule_and_validate_names_what_is_missing() {
 }
 
 #[test]
+fn configured_tasks_show_their_usage_and_validate_generate_inputs() {
+    let home = Home::with_pipeline(
+        r#"[pipeline]
+name = "notes"
+
+[upstream.fixture]
+provider = "google"
+model = "fixture-model"
+api_key_env = "RTK_TEST_NOTE_WORKER"
+
+[task.draft-note]
+kind = "generate"
+upstream = "fixture"
+
+[task.brief-note]
+kind = "summarize"
+"#,
+    );
+    let usage = r#"rtk draft-note --spec "..." --reference <file> --target <file>"#;
+    let listing = home.ok(&["tasks", "list"]);
+    let rows: Vec<_> = listing
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for expected in [
+        "task kind upstream usage".to_owned(),
+        format!("draft-note generate fixture {usage}"),
+        r#"brief-note summarize (none — inert) rtk brief-note --question "..." <paths...>"#
+            .to_owned(),
+    ] {
+        assert!(
+            rows.contains(&expected),
+            "missing {expected:?} in {listing}"
+        );
+    }
+
+    let target = home.path().join("notes.txt");
+    let reference = home.write("reference.txt", "Meeting notes\n");
+    let target_arg = target.to_str().unwrap();
+    let reference_arg = reference.to_str().unwrap();
+    let missing_target = home.fails(&["draft-note"]);
+    assert!(
+        missing_target.contains("generate needs --target <file>"),
+        "{missing_target}"
+    );
+    let missing_reference = home.fails(&["draft-note", "--target", target_arg]);
+    assert!(
+        missing_reference.contains("generate refuses to run without --reference <file>"),
+        "{missing_reference}"
+    );
+    let missing_spec = home.fails(&[
+        "draft-note",
+        "--target",
+        target_arg,
+        "--reference",
+        reference_arg,
+    ]);
+    assert!(
+        missing_spec.contains(r#"generate needs --spec "...""#),
+        "{missing_spec}"
+    );
+    assert!(
+        missing_spec.contains(&format!("usage: {usage}")),
+        "{missing_spec}"
+    );
+    assert!(!target.exists());
+}
+
+#[test]
 fn methods_list_names_every_method_chain_and_directive() {
     let out = Home::new().ok(&["methods", "list"]);
     for expected in [
