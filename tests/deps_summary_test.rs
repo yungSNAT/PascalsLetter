@@ -270,6 +270,67 @@ fn pyproject_summary_reads_poetry_tables() {
 }
 
 #[test]
+fn verbose_dependency_report_limits_each_manifest_section() {
+    let dir = common::tempdir();
+    let packages = |prefix: &str, count| {
+        (0..count)
+            .map(|i| (format!("{prefix}{i:02}"), "^1.0"))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let package = serde_json::json!({
+        "name": "fixture-web",
+        "description": PADDING.repeat(6),
+        "dependencies": packages("lib", 11),
+        "devDependencies": packages("dev", 7)
+    });
+    fs::write(
+        dir.path().join("package.json"),
+        serde_json::to_vec_pretty(&package).unwrap(),
+    )
+    .unwrap();
+    let requirements = (0..13)
+        .map(|i| format!("pkg{i:02}==1.0\n"))
+        .collect::<String>();
+    fs::write(dir.path().join("requirements.txt"), requirements).unwrap();
+    fs::write(
+        dir.path().join("go.mod"),
+        "module example.org/fixture\n\ngo 1.24\n\nrequire (\n\n\texample.org/clock v1.0.0\n)\n",
+    )
+    .unwrap();
+
+    let output = common::rtk_command()
+        .args(["-v", "deps"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let scan = format!("Scanning dependencies in: {}", dir.path().display());
+    assert!(stderr.lines().any(|line| line == scan), "{stderr}");
+
+    let runtime = (0..10)
+        .map(|i| format!("    lib{i:02} (^1.0)\n"))
+        .collect::<String>();
+    let dev = (0..5)
+        .map(|i| format!("    dev{i:02}\n"))
+        .collect::<String>();
+    let python = (0..10)
+        .map(|i| format!("    pkg{i:02}==1.0\n"))
+        .collect::<String>();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "Node.js (package.json):\n  fixture-web @ ?\n  Dependencies (11):\n\
+                 {runtime}    ... +1 more\n  Dev Dependencies (7):\n\
+                 {dev}    ... +2 more\n\
+                 Python (requirements.txt):\n  Packages (13):\n\
+                 {python}    ... +3 more\n\
+                 Go (go.mod):\n  example.org/fixture (go 1.24)\n  Dependencies (1):\n    example.org/clock v1.0.0\n"
+        )
+    );
+}
+
+#[test]
 fn a_manifest_that_is_not_toml_fails_naming_the_file() {
     let dir = common::tempdir();
     fs::write(
