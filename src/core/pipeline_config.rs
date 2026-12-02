@@ -1091,6 +1091,7 @@ mod tests {
         let expected = String::from_utf8_lossy(&bytes[..limit]);
         assert_eq!(file_head(&path).unwrap(), expected.as_ref());
         assert!(file_head(&dir.path().join("absent.txt")).is_none());
+        assert!(file_head(dir.path()).is_none());
     }
 
     #[test]
