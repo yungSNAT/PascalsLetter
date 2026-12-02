@@ -425,16 +425,19 @@ fn hook_audit_reports_rewrite_rates_skip_reasons_and_top_commands() {
     writeln!(records, "incomplete record").unwrap();
     drop(records);
 
-    let output = common::rtk_command_in(root.path())
-        .env("RTK_AUDIT_DIR", root.path())
-        .args(["-v", "hook-audit", "--since", "0"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let audit_since = |days: &str| {
+        let output = common::rtk_command_in(root.path())
+            .env("RTK_AUDIT_DIR", root.path())
+            .args(["-v", "hook-audit", "--since", days])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
     let expected = format!(
         concat!(
             "Hook Audit (all time)\n{}\n",
@@ -449,5 +452,8 @@ fn hook_audit_reports_rewrite_rates_skip_reasons_and_top_commands() {
         "─".repeat(30),
         log.display()
     );
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert_eq!(audit_since("0"), expected);
+    assert_eq!(audit_since("7"), "No entries in the last 7 days.\n");
+    std::fs::write(&log, "incomplete record\n").unwrap();
+    assert_eq!(audit_since("0"), "Audit log is empty.\n");
 }
