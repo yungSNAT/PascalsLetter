@@ -532,9 +532,9 @@ fn normalize_nix_command(cmd: &str) -> String {
             .map(|word| resolve_word_text(word, false))
             .collect();
         return match nix_cmd::nix_operation_with_index(&words) {
-            Some((op, index)) if !op.starts_with('-') => {
+            Some(("search", index)) => {
                 let (word, offset) = (raw_words[index + 1], starts[index + 1]);
-                format!("nix {op}{}", &cmd[offset + word.len()..])
+                format!("nix search{}", &cmd[offset + word.len()..])
             }
             _ => "nix".to_owned(),
         };
@@ -4480,6 +4480,10 @@ mod tests {
             "nix -f flake.nix search jq",
             "nix --option sandbox false search nixpkgs jq",
             "nix --override-input nixpkgs path:/tmp search jq",
+            "nix --max-jobs 4 --eval-store daemon search nixpkgs jq",
+            "nix --argstr x search search nixpkgs jq",
+            "nix 'search' nixpkgs jq",
+            "nix 'search' build",
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(command, &[]),
@@ -4492,6 +4496,12 @@ mod tests {
             "nix eval --expr 1",
             "nix flake show",
             "nix searchx",
+            "nix 'search build'",
+            "nix \"search build\"",
+            "nix 'search;build'",
+            "nix -- 'search build'",
+            "nix -f 'search' build",
+            r"nix search\ build",
             "nix -- --offline search nixpkgs jq",
             "nix -f search build",
             "nix -e search build",
@@ -4530,6 +4540,7 @@ mod tests {
             "nix -- search nixpkgs jq",
             "nix --offline -- search nixpkgs jq",
             "nix -f flake.nix search jq",
+            "nix 'search' build",
         ] {
             assert_eq!(
                 classify_command(command),
@@ -4543,6 +4554,11 @@ mod tests {
             );
         }
         for command in [
+            "nix 'search build'",
+            "nix \"search build\"",
+            "nix 'search;build'",
+            "nix -- 'search build'",
+            "nix -f 'search' build",
             "nix -f search build",
             "nix\t-f search build",
             "nix\tsearch nixpkgs jq",

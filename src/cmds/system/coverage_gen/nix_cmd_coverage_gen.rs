@@ -8,7 +8,7 @@ fn args(words: &[&str]) -> Vec<String> {
 fn fill_near_cap(lines: &[&str], margin: usize) -> String {
     let mut out = String::new();
     'fill: loop {
-        for line in lines {
+        for line in lines.iter().copied().chain(std::iter::once("")) {
             if out.len() + line.len() + 1 + margin > RAW_CAP {
                 break 'fill;
             }
@@ -102,21 +102,22 @@ fn count_is_a_lower_bound_at_the_capture_cap() {
     check_long_description_cap_cut();
 }
 
-const FIXTURE_COUNTS: &[(&str, usize)] = &[
-    ("search_cr_and_blank_descriptions_stdout.txt", 3),
-    ("search_desc_shapes_stdout.txt", 10),
-    ("search_dirty_flake_stdout.txt", 2),
-    ("search_hello_stdout.txt", 6),
-    ("search_jq_broad_stdout.txt", 64),
-    ("search_jq_color_stdout.txt", 24),
-    ("search_jq_stdout.txt", 24),
-    ("search_newline_and_cr_names_stdout.txt", 3),
-    ("search_nix235_ripgrep_stdout.txt", 9),
-    ("search_nodesc_last_stdout.txt", 1),
-    ("search_only_tests_stdout.txt", 1),
-    ("search_ripgrep_stdout.txt", 9),
+const FIXTURE_COUNTS: &[(&str, Option<usize>)] = &[
+    ("search_cr_and_blank_descriptions_stdout.txt", Some(3)),
+    ("search_desc_shapes_stdout.txt", Some(10)),
+    ("search_dirty_flake_stdout.txt", Some(2)),
+    ("search_hello_stdout.txt", Some(6)),
+    ("search_jq_broad_stdout.txt", Some(64)),
+    ("search_jq_color_stdout.txt", Some(24)),
+    ("search_jq_stdout.txt", Some(24)),
+    ("search_newline_and_cr_names_stdout.txt", Some(3)),
+    ("search_newline_star_name_stdout.txt", None),
+    ("search_nix235_ripgrep_stdout.txt", Some(9)),
+    ("search_nodesc_last_stdout.txt", Some(1)),
+    ("search_only_tests_stdout.txt", Some(1)),
+    ("search_ripgrep_stdout.txt", Some(9)),
     // `--json` fails on this flake: counted from its stdout capture.
-    ("search_warn_then_throw_stdout.txt", 1),
+    ("search_warn_then_throw_stdout.txt", Some(1)),
 ];
 
 /// Every result is either shown or counted, for every captured stdout.
@@ -135,28 +136,33 @@ fn every_printed_result_is_shown_or_counted() {
         }
         let raw = std::fs::read_to_string(&path).expect("read fixture");
         let missing = format!("{name}: add its `nix search --json` count");
-        let printed = FIXTURE_COUNTS
+        let expected = FIXTURE_COUNTS
             .iter()
             .find(|(f, _)| *f == name)
             .map(|(_, c)| *c)
             .expect(&missing);
         let filtered = render_search(&raw, false, |_, _| None);
         checked += 1;
-        let noun = if printed == 1 { "result" } else { "results" };
-        assert!(
-            filtered.starts_with(&format!("Nix: {printed} {noun} ")),
-            "{name}: {filtered}"
-        );
-        let shown = filtered
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.starts_with('…'))
-            .count();
-        let hidden: usize = filtered
-            .lines()
-            .find_map(|l| l.strip_prefix("… +")?.split(' ').next()?.parse().ok())
-            .unwrap_or(0);
-        assert_eq!(shown + hidden, printed, "{name}:\n{filtered}");
+        match expected {
+            Some(printed) => {
+                let noun = if printed == 1 { "result" } else { "results" };
+                assert!(
+                    filtered.starts_with(&format!("Nix: {printed} {noun} ")),
+                    "{name}: {filtered}"
+                );
+                let shown = filtered
+                    .lines()
+                    .skip(1)
+                    .take_while(|l| !l.starts_with('…'))
+                    .count();
+                let hidden: usize = filtered
+                    .lines()
+                    .find_map(|l| l.strip_prefix("… +")?.split(' ').next()?.parse().ok())
+                    .unwrap_or(0);
+                assert_eq!(shown + hidden, printed, "{name}:\n{filtered}");
+            }
+            None => assert_eq!(filtered, raw, "{name}: ambiguous output must stay raw"),
+        }
     }
     assert_eq!(checked, FIXTURE_COUNTS.len(), "a listed fixture is missing");
 }

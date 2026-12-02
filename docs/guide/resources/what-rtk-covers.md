@@ -145,7 +145,7 @@ listing into `head`, `tail`, or `cat`.
 | `curl` | Response body only, headers stripped |
 | `helm list` | Release name, namespace, status, and chart columns |
 | `terraform plan` | Planned changes summary, resource diffs condensed |
-| `nix search` | One line per package; first 20 shown, the rest counted (conservatively marked `"at least "` when nix fails or stdout nears 10 MiB; capture is uncapped, while the recall store holds up to 10 MiB per entry) with a recall hint; stderr forwarded (whole on failure or when short); a search with `--json`, `-v`/`--verbose`, `--debug`, `--debugger`, `--log-format` or `--trace-function-calls`, and other `nix` commands, pass through |
+| `nix search` | One line per package; first 20 shown, the rest counted (conservatively marked `"at least "` when nix fails or stdout nears 10 MiB; capture is uncapped, while the recall store holds up to 10 MiB per entry) with a recall hint when available; stderr forwarded (whole on failure or when short); a search with `--json`, `-v`/`--verbose`, `--debug`, `--debugger`, `--log-format` or `--trace-function-calls`, and other `nix` commands, pass through |
 
 ## Global flags
 

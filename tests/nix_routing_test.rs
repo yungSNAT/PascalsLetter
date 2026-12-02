@@ -9,8 +9,11 @@
 
 mod common;
 
-use std::fs::File;
-use std::process::{Output, Stdio};
+use std::fs::{File, OpenOptions};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn fixture(name: &str) -> String {
     format!("{}/tests/fixtures/nix/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -43,26 +46,24 @@ fn rtk_nix_captured(args: &[&str], raw_stdout: Option<&str>, stdout_mode: Stdio)
     rtk_nix_run(&[], args, "", raw_stdout, None, stdout_mode)
 }
 
-fn rtk_nix_run(
-    root_flags: &[&str],
-    args: &[&str],
-    stdin: &str,
-    raw_stdout: Option<&str>,
-    raw_stderr: Option<&str>,
-    stdout_mode: Stdio,
-) -> StubRun {
-    let dir = common::tempdir();
-    let stub = dir.path().join("nix");
-    let argv_file = dir.path().join("argv.txt");
+fn write_nix_stub(dir: &Path, argv_file: &Path) -> std::path::PathBuf {
+    let stub = dir.join("nix");
     std::fs::write(
         &stub,
         format!(
             "#!/bin/sh\n\
              printf '%s\\n' \"$@\" > {argv}\n\
+             if [ -n \"$RTK_NIX_READY\" ]; then\n\
+             \x20 trap 'cat \"$RTK_NIX_FIXTURE\"; if [ -n \"$RTK_NIX_STDERR\" ]; then cat \"$RTK_NIX_STDERR\" >&2; fi; exit \"${{RTK_NIX_EXIT:-0}}\"' TERM\n\
+             \x20 sleep 0.05\n\
+             \x20 printf '' > \"$RTK_NIX_READY\"\n\
+             \x20 while :; do sleep 0.02; done\n\
+             fi\n\
              if [ -n \"$RTK_NIX_FIXTURE\" ]; then\n\
              \x20 cat \"$RTK_NIX_FIXTURE\"\n\
              \x20 if [ -n \"$RTK_NIX_STDERR\" ]; then cat \"$RTK_NIX_STDERR\" >&2; fi\n\
-             \x20 exit 0\n\
+             \x20 if [ -n \"$RTK_NIX_SIGNAL\" ]; then kill -\"$RTK_NIX_SIGNAL\" $$; fi\n\
+             \x20 exit \"${{RTK_NIX_EXIT:-0}}\"\n\
              fi\n\
              for a in \"$@\"; do\n\
              \x20 if [ \"$a\" = build ]; then cat {build} >&2; exit 1; fi\n\
@@ -99,24 +100,51 @@ fn rtk_nix_run(
     let mut perms = std::fs::metadata(&stub).expect("stat stub").permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
     std::fs::set_permissions(&stub, perms).expect("chmod stub");
+    stub
+}
 
+fn prepared_rtk_cmd(
+    root: Option<&Path>,
+    dir: &Path,
+    argv_file: &Path,
+    raw_stdout: Option<&str>,
+    raw_stderr: Option<&str>,
+) -> Command {
+    write_nix_stub(dir, argv_file);
     let path = format!(
         "{}:{}",
-        dir.path().display(),
+        dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut cmd = common::rtk_command();
-    cmd.env("PATH", path).current_dir(dir.path());
+    let mut cmd = match root {
+        Some(r) => common::rtk_command_in(r),
+        None => common::rtk_command(),
+    };
+    cmd.env("PATH", path).current_dir(dir);
     if let Some(raw) = raw_stdout {
-        let raw_file = dir.path().join("raw_stdout.txt");
+        let raw_file = dir.join("raw_stdout.txt");
         std::fs::write(&raw_file, raw).expect("write raw stdout fixture");
         cmd.env("RTK_NIX_FIXTURE", raw_file);
     }
     if let Some(err) = raw_stderr {
-        let err_file = dir.path().join("raw_stderr.txt");
+        let err_file = dir.join("raw_stderr.txt");
         std::fs::write(&err_file, err).expect("write raw stderr fixture");
         cmd.env("RTK_NIX_STDERR", err_file);
     }
+    cmd
+}
+
+fn rtk_nix_run(
+    root_flags: &[&str],
+    args: &[&str],
+    stdin: &str,
+    raw_stdout: Option<&str>,
+    raw_stderr: Option<&str>,
+    stdout_mode: Stdio,
+) -> StubRun {
+    let dir = common::tempdir();
+    let argv_file = dir.path().join("argv.txt");
+    let mut cmd = prepared_rtk_cmd(None, dir.path(), &argv_file, raw_stdout, raw_stderr);
     let mut child = cmd
         .args(root_flags)
         .arg("nix")
@@ -169,14 +197,14 @@ fn search_is_filtered_everything_else_passes_through() {
         read("search_dirty_flake_json_stderr.txt")
     );
 
-    // `nix search nixpkgs ^ --json` is one line of 19 MB: past the runner's
-    // 10 MiB capture it would be dropped whole, so `--json` passes through.
+    // `nix search nixpkgs ^ --json` is structured JSON for a program (and can
+    // exceed 10 MiB on a single line), so `--json` passes through unbuffered.
     let out = rtk_nix(&["search", "nixpkgs", "everything", "--json"], "");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout.len(), 11_534_336 + "{\"a\":\"\"}\n".len());
 
-    // `-v` prints a progress line per attribute that can push the error nix
-    // prints last past the runner's capture: such a search is left as printed.
+    // `-v` prints live per-attribute progress on stderr (14-24 MB on nixpkgs),
+    // so `-v` passes through directly rather than buffering or capping stderr.
     let out = rtk_nix(&["-v", "search", "nixpkgs", "^jq"], "");
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
@@ -322,7 +350,7 @@ fn search_is_filtered_everything_else_passes_through() {
     // when compacted (combined with jq entries so the savings guard keeps the
     // filtered view instead of falling back to short raw output).
     let cr_combined = format!(
-        "{}\n{}\n{}",
+        "{}\n\n{}\n\n{}",
         read("search_cr_and_blank_descriptions_stdout.txt"),
         read("search_newline_and_cr_names_stdout.txt"),
         read("search_jq_stdout.txt"),
@@ -409,4 +437,305 @@ fn search_is_filtered_everything_else_passes_through() {
         assert_eq!(code, Some(1), "{cmd}");
         assert_eq!(rewritten, "", "{cmd}");
     }
+
+    assert_grammar_attached_and_quoted_cases();
+    assert_stderr_to_dev_full();
+    assert_signal_termination_flushes_both_streams();
+    assert_over_10mib_filtered_capture_and_recall();
+}
+
+fn assert_grammar_attached_and_quoted_cases() {
+    let run = rtk_nix_captured(
+        &["--log-format=raw", "search", "nixpkgs", "^jq"],
+        None,
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&run.output.stdout),
+        read("search_jq_stdout.txt")
+    );
+
+    let run = rtk_nix_captured(
+        &["--option=foo", "search", "nixpkgs", "^jq"],
+        None,
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&run.output.stdout).starts_with("Nix: 24 results (showing 20)\n")
+    );
+
+    let run = rtk_nix_captured(
+        &[
+            "--max-jobs",
+            "4",
+            "--eval-store",
+            "daemon",
+            "search",
+            "nixpkgs",
+            "^jq",
+        ],
+        None,
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&run.output.stdout).starts_with("Nix: 24 results (showing 20)\n")
+    );
+
+    let star_name = read("search_newline_star_name_stdout.txt");
+    let run = rtk_nix_captured(
+        &["search", "nixpkgs", "a"],
+        Some(&star_name),
+        Stdio::piped(),
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&run.output.stdout), star_name);
+
+    for cmd in [
+        "nix 'search build'",
+        "nix \"search build\"",
+        "nix 'search;build'",
+        "nix -- 'search build'",
+    ] {
+        let (code, rewritten) = rewrite(cmd);
+        assert_eq!(code, Some(1), "{cmd}");
+        assert_eq!(rewritten, "", "{cmd}");
+    }
+
+    for cmd in [
+        "nix --max-jobs 4 --eval-store daemon search nixpkgs jq",
+        "nix 'search' build",
+    ] {
+        let (code, rewritten) = rewrite(cmd);
+        assert!(matches!(code, Some(0) | Some(3)), "{cmd}: {code:?}");
+        assert_eq!(rewritten, format!("rtk {cmd}"), "{cmd}");
+    }
+}
+
+fn open_dev_full() -> File {
+    OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full")
+}
+
+fn wait_for_file(path: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn assert_stderr_to_dev_full() {
+    let jq = read("search_jq_stdout.txt");
+
+    // Child exiting 7 with non-empty stderr while rtk's stderr goes to /dev/full
+    // must still exit 7 (not panic with 101).
+    let dir = common::tempdir();
+    let argv = dir.path().join("argv.txt");
+    let mut cmd = prepared_rtk_cmd(
+        None,
+        dir.path(),
+        &argv,
+        Some(&jq),
+        Some("error: failed 7\n"),
+    );
+    let out = cmd
+        .args(["nix", "search", "nixpkgs", "^jq"])
+        .env("RTK_NIX_EXIT", "7")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(open_dev_full()))
+        .output()
+        .expect("run rtk exit 7 with /dev/full stderr");
+    assert_eq!(out.status.code(), Some(7));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("Nix: at least 24 results (showing 20)\n")
+    );
+
+    // Self-signalled stub with stderr redirected to /dev/full must also avoid panic.
+    let dir = common::tempdir();
+    let argv = dir.path().join("argv.txt");
+    let mut cmd = prepared_rtk_cmd(None, dir.path(), &argv, Some(&jq), Some("error: term\n"));
+    let out = cmd
+        .args(["nix", "search", "nixpkgs", "^jq"])
+        .env("RTK_NIX_SIGNAL", "TERM")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(open_dev_full()))
+        .output()
+        .expect("run rtk self-SIGTERM with /dev/full stderr");
+    assert_eq!(out.status.code(), Some(128 + libc::SIGTERM));
+
+    // Relayed SIGTERM to rtk with stderr redirected to /dev/full must still reach
+    // `die_by_relayed_signal` instead of panicking on `eprint!`.
+    let dir = common::tempdir();
+    let argv = dir.path().join("argv.txt");
+    let ready = dir.path().join("ready");
+    let mut cmd = prepared_rtk_cmd(None, dir.path(), &argv, Some(&jq), Some("error: relayed\n"));
+    let child = cmd
+        .args(["nix", "search", "nixpkgs", "^jq"])
+        .env("RTK_NIX_READY", &ready)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(open_dev_full()))
+        .spawn()
+        .expect("spawn rtk for relayed signal with /dev/full stderr");
+    assert!(
+        wait_for_file(&ready, Duration::from_secs(10)),
+        "stub never became ready"
+    );
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success());
+    let out = child.wait_with_output().expect("wait rtk");
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM));
+}
+
+fn assert_signal_termination_flushes_both_streams() {
+    let jq = read("search_jq_stdout.txt");
+    let sig_err = "signal stderr line 1\nsignal stderr line 2\n";
+
+    for (sig_name, sig_num) in [("TERM", libc::SIGTERM), ("KILL", libc::SIGKILL)] {
+        let dir = common::tempdir();
+        let argv = dir.path().join("argv.txt");
+        let mut cmd = prepared_rtk_cmd(None, dir.path(), &argv, Some(&jq), Some(sig_err));
+        let out = cmd
+            .args(["nix", "search", "nixpkgs", "^jq"])
+            .env("RTK_NIX_SIGNAL", sig_name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run signalled nix stub");
+        assert_eq!(out.status.code(), Some(128 + sig_num));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with("Nix: at least 24 results (showing 20)\n"),
+            "{sig_name}: {stdout}"
+        );
+        assert!(
+            stdout.contains("\n… at least +4 more, refine the query\n"),
+            "{sig_name}: {stdout}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), sig_err);
+    }
+
+    let dir = common::tempdir();
+    let argv = dir.path().join("argv.txt");
+    let ready = dir.path().join("ready");
+    let relayed_err = "relayed stderr line 1\nrelayed stderr line 2\n";
+    let mut cmd = prepared_rtk_cmd(None, dir.path(), &argv, Some(&jq), Some(relayed_err));
+    let child = cmd
+        .args(["nix", "search", "nixpkgs", "^jq"])
+        .env("RTK_NIX_READY", &ready)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rtk for relayed signal");
+    assert!(
+        wait_for_file(&ready, Duration::from_secs(10)),
+        "stub never became ready"
+    );
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(killed.success());
+    let out = child.wait_with_output().expect("wait rtk");
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("Nix: 24 results (showing 20)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\n… +4 more, refine the query\n"),
+        "{stdout}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), relayed_err);
+}
+
+fn assert_over_10mib_filtered_capture_and_recall() {
+    const RAW_CAP: usize = 10_485_760;
+    const TOTAL_ENTRIES: usize = 5_500;
+    let desc = "d".repeat(2_050);
+    let mut big_raw = String::with_capacity(11_600_000);
+    for i in 0..TOTAL_ENTRIES {
+        use std::fmt::Write;
+        let _ = writeln!(
+            big_raw,
+            "* packages.x86_64-linux.pkg-{i:04} (1.0)\n  {desc}"
+        );
+        if i + 1 < TOTAL_ENTRIES {
+            big_raw.push('\n');
+        }
+    }
+    assert!(big_raw.len() > RAW_CAP);
+
+    let root = common::tempdir();
+    let dir = common::tempdir();
+    let argv = dir.path().join("argv.txt");
+    let mut cmd = prepared_rtk_cmd(Some(root.path()), dir.path(), &argv, Some(&big_raw), None);
+    let out = cmd
+        .args(["nix", "search", "nixpkgs", "pkg"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run >10 MiB nix search");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("Nix: at least 5500 results (showing 20)\n"),
+        "{}",
+        &stdout[..stdout.len().min(300)]
+    );
+    assert!(stdout.contains("packages.x86_64-linux.pkg-0000 (1.0) - "));
+    assert!(stdout.contains("packages.x86_64-linux.pkg-0019 (1.0) - "));
+    assert!(!stdout.contains("packages.x86_64-linux.pkg-0020 "));
+    assert!(stdout.contains("\n… at least +5480 more, refine the query\n"));
+    assert!(stdout.contains("(storage limit): rtk recall "));
+
+    let hash = stdout
+        .split("rtk recall ")
+        .nth(1)
+        .and_then(|tail| tail.split(']').next())
+        .expect("recall hash in hint")
+        .to_string();
+
+    let recall_out = common::rtk_command_in(root.path())
+        .args(["recall", &hash])
+        .output()
+        .expect("run rtk recall");
+    assert_eq!(recall_out.status.code(), Some(0));
+    assert!(recall_out.stdout.len() <= RAW_CAP);
+    let recalled = String::from_utf8_lossy(&recall_out.stdout);
+    assert!(recalled.contains("packages.x86_64-linux.pkg-0020 (1.0) - "));
+    assert!(!recalled.contains("packages.x86_64-linux.pkg-0000 "));
+    assert!(!recalled.contains("packages.x86_64-linux.pkg-5499 "));
+    let recall_err = String::from_utf8_lossy(&recall_out.stderr);
+    assert!(recall_err.contains("stored truncated"), "{recall_err}");
+
+    let conn = rusqlite::Connection::open(root.path().join("rtk").join("recall.db"))
+        .expect("open recall.db");
+    let (byte_size, truncated, blob_len): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT byte_size, truncated, LENGTH(blob) FROM recall WHERE hash = ?1",
+            [&hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("recall row");
+    assert!(byte_size > RAW_CAP as i64);
+    assert_eq!(truncated, 1);
+    assert!(blob_len <= RAW_CAP as i64);
 }

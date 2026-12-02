@@ -70,7 +70,9 @@ fn run_search(cmd: &mut std::process::Command, display: &str) -> Result<i32> {
         })
     });
     if let Some(text) = &forwarded {
-        eprint!("{text}");
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(text.as_bytes());
+        let _ = stderr.flush();
     }
     let emitted = match &forwarded {
         Some(text) => Cow::Owned(format!("{shown}{text}")),
@@ -188,11 +190,11 @@ fn has_flag(args: &[String], pred: impl Fn(TokenKind, &str) -> bool) -> bool {
 }
 
 /// Whether the search is left as nix prints it. `--json` is output for a
-/// program; `--debugger` is interactive. `-v`, `--debug` and
-/// `--log-format internal-json` print a record per attribute on stderr (14 to
-/// 24 MB on nixpkgs, nix 2.36), `--trace-function-calls` one per function
-/// call: past the runner's 10 MiB capture, which skips lines once full, the
-/// error nix prints last can be lost. Any `--log-format` is left alone.
+/// program; `--debugger` is interactive. `-v`, `--debug`, `--log-format`
+/// (e.g. `internal-json`) and `--trace-function-calls` request live diagnostics
+/// or per-attribute/per-call traces on stderr (14 to 24 MB on nixpkgs, nix
+/// 2.36) that should stream directly rather than being buffered, capped on
+/// stderr, or truncated past the recall store's 10 MiB entry limit.
 fn passes_through(args: &[String]) -> bool {
     has_flag(args, |kind, text| {
         matches!(
@@ -221,27 +223,41 @@ fn filter_nix_search(stdout: &str, exit_code: i32) -> String {
 }
 
 fn parse_search_entries(stdout: &str) -> Vec<String> {
-    let (mut entries, mut pending) = (Vec::new(), None);
+    enum State {
+        Ready,
+        InName(String),
+        AfterDesc,
+    }
+    let (mut entries, mut state) = (Vec::new(), State::Ready);
     for raw_line in stdout.lines() {
         // nix 2.35 colours its output even outside a terminal.
         let line = strip_ansi(raw_line);
         let trimmed = line.trim();
         if let Some(name) = line.strip_prefix("* ") {
-            if let Some(entry) = pending.replace(normalize_entry_name(name)) {
-                entries.push(entry);
-            }
-        } else if let Some(entry) = pending.take() {
-            if trimmed.is_empty() {
-                entries.push(entry);
-            } else if line.starts_with(' ') {
-                entries.push(format!("{entry} - {}", trimmed.replace('\r', " ")));
-            } else {
-                // The rest of a name holding a newline: nix prints it as is.
-                pending = Some(format!("{entry} {}", trimmed.replace('\r', " ")));
-            }
+            state = match state {
+                State::Ready => State::InName(normalize_entry_name(name)),
+                State::InName(_) | State::AfterDesc => return Vec::new(),
+            };
+            continue;
         }
+        state = match state {
+            State::Ready | State::AfterDesc if trimmed.is_empty() => State::Ready,
+            State::Ready | State::AfterDesc => state,
+            State::InName(entry) if trimmed.is_empty() => {
+                entries.push(entry);
+                State::Ready
+            }
+            State::InName(entry) if line.starts_with(' ') => {
+                entries.push(format!("{entry} - {}", trimmed.replace('\r', " ")));
+                State::AfterDesc
+            }
+            State::InName(entry) => {
+                // The rest of a name holding a newline: nix prints it as is.
+                State::InName(format!("{entry} {}", trimmed.replace('\r', " ")))
+            }
+        };
     }
-    if let Some(entry) = pending {
+    if let State::InName(entry) = state {
         entries.push(entry);
     }
     entries
@@ -404,7 +420,8 @@ mod tests {
         );
     }
 
-    /// nix prints no blank line after the last result.
+    /// nix prints a blank line before every later result and no blank line after
+    /// the last result.
     #[test]
     fn last_entry_without_description_is_kept() {
         let raw = include_str!("../../../tests/fixtures/nix/search_nodesc_last_stdout.txt");
@@ -413,9 +430,44 @@ mod tests {
             "Nix: 1 result (showing 1)\nvimPlugins.blink-ripgrep-nvim (2.2.7)"
         );
         assert_eq!(
-            filter_nix_search("* a (1)\n* b (2)\n", 0),
+            filter_nix_search("* a (1)\n\n* b (2)\n", 0),
             "Nix: 2 results (showing 2)\na (1)\nb (2)"
         );
+    }
+
+    /// Ambiguous adjacent `* ` headers (such as an attribute named `"a\n* b"`
+    /// or an unseparated `* ` after a description) reject summarization and
+    /// fall back to raw output without fabricating or inflating counts.
+    #[test]
+    fn ambiguous_adjacent_star_headers_fall_back_to_raw() {
+        let raw = include_str!("../../../tests/fixtures/nix/search_newline_star_name_stdout.txt");
+        assert_eq!(filter_nix_search(raw, 0), raw);
+        assert_eq!(
+            filter_nix_search("* a (1)\n* b (2)\n", 0),
+            "* a (1)\n* b (2)\n"
+        );
+        assert_eq!(
+            filter_nix_search("* a (1)\n  desc\n* b (2)\n", 0),
+            "* a (1)\n  desc\n* b (2)\n"
+        );
+    }
+
+    /// When recovery returns `None` (or `RTK_RECALL=0` disables recovery),
+    /// `render_search` and `filter_nix_search` omit the recall hint cleanly.
+    #[test]
+    fn truncated_search_without_recovery_omits_hint() {
+        let raw = include_str!("../../../tests/fixtures/nix/search_jq_stdout.txt");
+        let filtered = render_search(raw, false, |_, _| None);
+        let lines: Vec<&str> = filtered.lines().collect();
+        assert_eq!(lines[0], "Nix: 24 results (showing 20)");
+        assert_eq!(lines.len(), 22, "{filtered}");
+        assert_eq!(lines[21], "… +4 more, refine the query");
+        assert!(!filtered.contains("rtk recall"), "{filtered}");
+
+        let disabled = crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            filter_nix_search(raw, 0)
+        });
+        assert_eq!(disabled, filtered);
     }
 
     /// nix stops at the first evaluation error, after printing the results
