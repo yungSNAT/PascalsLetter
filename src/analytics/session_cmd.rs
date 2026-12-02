@@ -12,8 +12,8 @@ use crate::discover::provider::{
 };
 use crate::discover::registry::{
     Classification, ExcludePattern, classify_command, collapse_line_continuations,
-    compile_exclude_patterns, normalize_transparent_prefixes, rewrite_command_precompiled,
-    split_command_chain,
+    collapse_line_continuations_ignoring_quotes, compile_exclude_patterns,
+    normalize_transparent_prefixes, rewrite_command_precompiled, split_command_chain,
 };
 use anyhow::{Context, Result};
 use std::cmp::Reverse;
@@ -696,9 +696,9 @@ fn read_heredoc_delimiter(command: &str, mut i: usize) -> (Option<String>, usize
     (valid.then_some(delim), i)
 }
 
-fn unused_substitution_marker(s1: &str, s2: Option<&str>) -> String {
+fn unused_substitution_marker(s1: &str, s2: &str, s3: Option<&str>) -> String {
     let mut marker = "…".to_owned();
-    while s1.contains(&marker) || s2.is_some_and(|s| s.contains(&marker)) {
+    while s1.contains(&marker) || s2.contains(&marker) || s3.is_some_and(|s| s.contains(&marker)) {
         marker.push('_');
     }
     marker
@@ -707,12 +707,12 @@ fn unused_substitution_marker(s1: &str, s2: Option<&str>) -> String {
 /// The program a Bash call's output is credited to: the first part of its
 /// chain, across lines and subshells, that runs something other than `cd`, so
 /// `cd app && cargo test` is cargo. Heredoc bodies are skipped, and the chain is
-/// split with its line continuations collapsed as bash joins the lines (both
-/// before and after substitution blanking so nested quotes inside `$(...)` do
-/// not hide a trailing `\<newline>`). A part is named as RTK
-/// records it (`cat f` is `read`, for `rtk read`) only when the whole command's
-/// rewrite, split the same way, has the part's own rewrite at the same
-/// position; any other part, and every part when the 2 splits differ in
+/// split with its line continuations collapsed as bash joins the lines (iterating
+/// with substitution blanking until convergence so nested quotes inside `$(...)`
+/// do not hide a trailing `\<newline>` or another `$(...)`). A part is named as
+/// RTK records it (`cat f` is `read`, for `rtk read`) only when the whole
+/// command's rewrite, split the same way, has the part's own rewrite at the
+/// same position; any other part, and every part when the 2 splits differ in
 /// length, is named as typed. Any word holding a blanked substitution in the
 /// program's place is named `(substitution)`. `excluded` and `prefixes` are the
 /// hook's, compiled and normalised.
@@ -725,11 +725,22 @@ fn bash_program(command: &str, excluded: &[ExcludePattern], prefixes: &[String])
     // Split the text the rewrite split, its line continuations collapsed as bash
     // joins the lines, whether or not the hook rewrites it.
     let collapsed = collapse_line_continuations(&stripped);
-    let marker = unused_substitution_marker(&collapsed, hooked.as_deref());
+    let collapsed_no_quotes = collapse_line_continuations_ignoring_quotes(&collapsed);
+    let marker = unused_substitution_marker(&collapsed, &collapsed_no_quotes, hooked.as_deref());
     let blank = |text: &str| blank_substitutions_with_marker(&blank_comments(text).code, &marker);
     let hooked = hooked.map(|whole| blank(&whole).0);
-    let (blanked, saw_subst) = blank(&collapsed);
-    let code = collapse_line_continuations(&blanked);
+    let (mut code, mut saw_subst) = blank(&collapsed);
+    for _ in 0..=code.matches("\\\n").count() {
+        let std::borrow::Cow::Owned(next) = collapse_line_continuations(&code) else {
+            break;
+        };
+        if next == code {
+            break;
+        }
+        let (reblanked, more) = blank(&next);
+        saw_subst |= more;
+        code = reblanked;
+    }
     let parts = split_for_permissions(&code);
     let hooked_parts = hooked
         .as_deref()
@@ -804,69 +815,58 @@ fn blank_substitutions_with_marker(command: &str, marker: &str) -> (String, bool
     (out, replaced)
 }
 
+fn literal_quote_end(bytes: &[u8], mut i: usize, ansi_c: bool) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\'' {
+            return i + 1;
+        }
+        i += if ansi_c && b == b'\\' { 2 } else { 1 };
+    }
+    bytes.len()
+}
+
+fn double_quote_end(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            i += 2;
+        } else if bytes[i..].starts_with(b"${") {
+            i = param_brace_end(bytes, i);
+        } else if bytes[i..].starts_with(b"$(") || b == b'`' {
+            i = substitution_end(bytes, i);
+        } else if b == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
 fn param_brace_end(bytes: &[u8], start: usize) -> usize {
-    let mut frames = vec![None];
+    let mut depth = 1usize;
     let mut i = start + 2;
     while let Some(&b) = bytes.get(i) {
-        let top = frames.len() - 1;
-        match frames[top] {
-            Some(QuoteKind::Single) => {
-                if b == b'\'' {
-                    frames[top] = None;
-                }
-                i += 1;
+        if b == b'\\' {
+            i += 2;
+        } else if bytes[i..].starts_with(b"${") {
+            depth += 1;
+            i += 2;
+        } else if bytes[i..].starts_with(b"$(") || b == b'`' {
+            i = substitution_end(bytes, i);
+        } else if bytes[i..].starts_with(b"$'") {
+            i = literal_quote_end(bytes, i + 2, true);
+        } else if b == b'\'' {
+            i = literal_quote_end(bytes, i + 1, false);
+        } else if b == b'"' {
+            i = double_quote_end(bytes, i + 1);
+        } else if b == b'}' {
+            depth -= 1;
+            i += 1;
+            if depth == 0 {
+                return i;
             }
-            Some(QuoteKind::AnsiC) => {
-                if b == b'\'' {
-                    frames[top] = None;
-                } else if b == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            Some(QuoteKind::Double) => {
-                if b == b'\\' {
-                    i += usize::from(i + 1 < bytes.len()) + 1;
-                } else if bytes[i..].starts_with(b"${") {
-                    frames.push(None);
-                    i += 2;
-                } else if bytes[i..].starts_with(b"$(") || b == b'`' {
-                    i = substitution_end(bytes, i);
-                } else {
-                    if b == b'"' {
-                        frames[top] = None;
-                    }
-                    i += 1;
-                }
-            }
-            None => {
-                if b == b'\\' {
-                    i += usize::from(i + 1 < bytes.len()) + 1;
-                } else if bytes[i..].starts_with(b"${") {
-                    frames.push(None);
-                    i += 2;
-                } else if bytes[i..].starts_with(b"$(") || b == b'`' {
-                    i = substitution_end(bytes, i);
-                } else if bytes[i..].starts_with(b"$'") {
-                    frames[top] = Some(QuoteKind::AnsiC);
-                    i += 2;
-                } else if matches!(b, b'\'' | b'"') {
-                    frames[top] = Some(if b == b'\'' {
-                        QuoteKind::Single
-                    } else {
-                        QuoteKind::Double
-                    });
-                    i += 1;
-                } else if b == b'}' {
-                    frames.pop();
-                    i += 1;
-                    if frames.is_empty() {
-                        return i;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+        } else {
+            i += 1;
         }
     }
     bytes.len()
@@ -882,28 +882,40 @@ fn blank_substitutions(command: &str) -> String {
 /// end of `bytes` when it never closes. Only parentheses are balanced, so an
 /// unopened `)` such as a `case` pattern's ends the substitution early.
 fn substitution_end(bytes: &[u8], start: usize) -> usize {
-    let backtick = bytes[start] == b'`';
-    let mut depth = 0usize;
-    let mut quote = None;
     let mut i = start + 1;
-    while let Some(&b) = bytes.get(i) {
-        match (quote, b) {
-            (Some(b'\''), b'\'') | (Some(b'"'), b'"') => quote = None,
-            (Some(b'\''), _) => {}
-            (_, b'\\') => i += 1,
-            (Some(_), _) => {}
-            (None, b'`') if backtick => return i + 1,
-            (None, b'\'' | b'"') if !backtick => quote = Some(b),
-            (None, b'(') if !backtick => depth += 1,
-            (None, b')') if !backtick => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
+    if bytes[start] == b'`' {
+        while let Some(&b) = bytes.get(i) {
+            if b == b'`' {
+                return i + 1;
             }
-            _ => {}
+            i += if b == b'\\' { 2 } else { 1 };
         }
-        i += 1;
+    } else {
+        let mut depth = 0usize;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\\' {
+                i += 2;
+            } else if bytes[i..].starts_with(b"${") {
+                i = param_brace_end(bytes, i);
+            } else if bytes[i..].starts_with(b"$'") {
+                i = literal_quote_end(bytes, i + 2, true);
+            } else if b == b'\'' {
+                i = literal_quote_end(bytes, i + 1, false);
+            } else if b == b'"' {
+                i = double_quote_end(bytes, i + 1);
+            } else if b == b'(' {
+                depth += 1;
+                i += 1;
+            } else if b == b')' {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
     bytes.len()
 }
@@ -1985,8 +1997,33 @@ mod tests {
             ("X=${a:-${b#x}} cargo test", "X=… cargo test"),
             ("X=${v:-$(echo })} cargo test", "X=… cargo test"),
             ("X=${v#unclosed", "X=…"),
+            ("X=${v:-$(echo $'a\\'')} && cargo test", "X=… && cargo test"),
+            ("X=${v:-$(echo $'a\\')')} cargo test", "X=… cargo test"),
+            (
+                "X=${v:-$(echo \"${w#'\"'}\")} && cargo test",
+                "X=… && cargo test",
+            ),
+            ("X=$(echo $'a\\'') && cargo test", "X=… && cargo test"),
+            ("X=$(echo \"${v#'\"'}\") && cargo test", "X=… && cargo test"),
+            ("X=$(echo ${v#'\"'}) && cargo test", "X=… && cargo test"),
+            ("X=$(echo \"a\\\"\") && cargo test", "X=… && cargo test"),
+            (
+                "X=$(echo \"$(echo \")\")\") && cargo test",
+                "X=… && cargo test",
+            ),
+            ("X=$(echo 'unclosed", "X=…"),
+            ("X=$(echo \"unclosed", "X=…"),
         ] {
             assert_eq!(blank_substitutions(command), blanked, "{command}");
+        }
+        for command in [
+            "X=${v:-$(echo $'a\\'')} && cargo test",
+            "X=${v:-$(echo $'a\\')')} cargo test",
+            "X=${v:-$(echo \"${w#'\"'}\")} && cargo test",
+            "X=$(echo $'a\\'') && cargo test",
+            "X=$(echo \"${v#'\"'}\") && cargo test",
+        ] {
+            assert_eq!(program(command), "cargo", "{command}");
         }
     }
 
@@ -2016,6 +2053,7 @@ mod tests {
 
     #[test]
     fn test_heredoc_fd_stops_at_comment_and_delimiter_boundaries() {
+        assert_eq!(program("\\\n2<<EOF\nmake\nEOF\ncargo test"), "cargo");
         assert_eq!(
             program("# comment\\\n2<<EOF\nmake\nEOF\ncargo test"),
             "cargo"
@@ -2114,8 +2152,27 @@ mod tests {
     #[test]
     fn test_unused_substitution_marker_and_collapsed_collision() {
         assert_eq!(program("…\\\n_ $(pwd)"), "…_");
-        assert_eq!(unused_substitution_marker("…", Some("…_")), "…__");
-        assert_eq!(unused_substitution_marker("ok", Some("…")), "…_");
+        assert_eq!(unused_substitution_marker("…", "…", Some("…_")), "…__");
+        assert_eq!(unused_substitution_marker("ok", "ok", Some("…")), "…_");
+        assert_eq!(unused_substitution_marker("…\\\n_", "…_", None), "…__");
+        assert_eq!(
+            program("cd \"$(grep -l \"it's\" f)\" && X=$\\\n(pwd) cargo test"),
+            "cargo"
+        );
+        assert_eq!(
+            program("cd \"$(grep -l \"it's\" f)\" && $\\\n(which cargo) test"),
+            "(substitution)"
+        );
+        assert_eq!(
+            program("cd \"$(grep -l \"it's\" f)\" && …\\\n_ $(pwd)"),
+            "…_"
+        );
+        assert_eq!(
+            program(
+                "cd \"$(grep -l \"it's\" f)\" && X=$\\\n(echo \"$(grep -l \"isn't\" g)\") && Y=$\\\n(pwd) cargo test"
+            ),
+            "cargo"
+        );
     }
 
     #[test]
