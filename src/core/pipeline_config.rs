@@ -1023,6 +1023,78 @@ mod tests {
     }
 
     #[test]
+    fn missing_user_and_project_files_keep_other_rules_available() {
+        let (dir, mut paths) = user_files(&[("guard.toml", GUARD)]);
+        paths.push((Scope::User, dir.path().join("missing-user.toml")));
+        paths.push((Scope::Project, dir.path().join("missing-project.toml")));
+
+        let loaded = crate::core::user_env::with_vars(
+            &[("RTK_TRUST_PROJECT_FILTERS", Some("1")), ("CI", Some("1"))],
+            || load_from(paths, &ValidateCtx::default()),
+        );
+        assert!(!loaded.fell_back);
+        assert!(rule_names(&loaded).iter().any(|name| name == "no-big"));
+        for (code, name) in [
+            (Code::Load, "missing-user.toml"),
+            (Code::Trust, "missing-project.toml"),
+        ] {
+            assert!(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == code && d.render().contains(name)),
+                "missing diagnostic for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn eval_candidate_reads_shadow_first_and_rejects_a_broken_shadow() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::core::user_env::with_path("RTK_CONFIG_DIR", Some(dir.path()), || {
+            let user = user_pipelines_dir().unwrap();
+            let shadow = shadow_pipelines_dir().unwrap();
+            assert!(user.starts_with(dir.path()));
+            assert!(shadow.starts_with(&user));
+            std::fs::create_dir_all(&shadow).unwrap();
+            std::fs::write(user.join("trial.toml"), GUARD).unwrap();
+            set_eval_candidate(Some("trial")).unwrap();
+
+            let (name, loaded) = load_eval_candidate().unwrap();
+            assert_eq!(name, "trial");
+            assert!(rule_names(&loaded).iter().any(|name| name == "no-big"));
+
+            let shadow_file = shadow.join("trial.toml");
+            std::fs::write(&shadow_file, GUARD.replace("no-big", "shadow-rule")).unwrap();
+            let (_, loaded) = load_eval_candidate().unwrap();
+            let names = rule_names(&loaded);
+            assert!(names.iter().any(|name| name == "shadow-rule"));
+            assert!(!names.iter().any(|name| name == "no-big"));
+
+            std::fs::write(shadow_file, "[").unwrap();
+            assert!(load_eval_candidate().is_none());
+            set_eval_candidate(None).unwrap();
+            assert!(eval_candidate().is_none());
+        });
+    }
+
+    #[test]
+    fn file_head_caps_the_preview_and_replaces_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        let limit = 64 * 1024;
+        let mut bytes = vec![b'x'; limit + 1];
+        bytes[0] = 0xff;
+        bytes[limit] = b'z';
+        std::fs::write(&path, &bytes).unwrap();
+
+        let expected = String::from_utf8_lossy(&bytes[..limit]);
+        assert_eq!(file_head(&path).unwrap(), expected.as_ref());
+        assert!(file_head(&dir.path().join("absent.txt")).is_none());
+        assert!(file_head(dir.path()).is_none());
+    }
+
+    #[test]
     fn the_hook_load_drops_a_task_named_after_a_real_command() {
         let (_dir, paths) = user_files(&[
             ("a.toml", GUARD),
