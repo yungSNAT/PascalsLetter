@@ -655,6 +655,19 @@ fn is_backtick_escape(bytes: &[u8], i: usize, in_double: bool) -> bool {
             .is_some_and(|&next| is_backtick_escapable(next, in_double))
 }
 
+fn toggle_backtick_double(
+    kind: &mut ShellKind,
+    quote: &mut Option<QuoteKind>,
+    toggle_double: Option<bool>,
+) {
+    if let Some(already_in_double) = toggle_double {
+        *quote = (!already_in_double).then_some(QuoteKind::Double);
+        if !already_in_double && let ShellKind::ParamBrace(p) = kind {
+            p.part.on_nested();
+        }
+    }
+}
+
 fn comment_end(src: &str, bytes: &[u8], start: usize, backtick_in_double: Option<bool>) -> usize {
     if let Some(in_double) = backtick_in_double {
         let mut i = start + 1;
@@ -715,9 +728,8 @@ impl<'a> ShellState<'a> {
                 self.i += 2;
             }
             Some(&b'"') if in_double => {
-                if let Some(already_in_double) = toggle_double {
-                    self.frames[top].quote = (!already_in_double).then_some(QuoteKind::Double);
-                }
+                let frame = &mut self.frames[top];
+                toggle_backtick_double(&mut frame.kind, &mut frame.quote, toggle_double);
                 self.word_start = false;
                 self.i += 2;
             }
@@ -1010,7 +1022,7 @@ fn read_physical_heredoc_line<'a>(
                 }
             }
         }
-        let c = src[i..].chars().next().expect("valid utf8 boundary");
+        let c = char_at(src, i);
         out.push(c);
         i += c.len_utf8();
     }
@@ -1360,7 +1372,11 @@ fn step_delim_paren(kind: &mut ShellKind, c: char) -> bool {
     false
 }
 
-fn push_delim_backtick_pair(cur: &mut DelimCursor<'_>, in_double: bool, delim: &mut String) {
+fn push_delim_backtick_pair(
+    cur: &mut DelimCursor<'_>,
+    in_double: bool,
+    delim: &mut String,
+) -> bool {
     match cur.peek_char() {
         Some(('\\', a1)) => {
             let after = DelimCursor::new(cur.src, a1, cur.backtick_in_double);
@@ -1380,9 +1396,11 @@ fn push_delim_backtick_pair(cur: &mut DelimCursor<'_>, in_double: bool, delim: &
         Some((other, a1)) if other != '`' => {
             delim.push(other);
             cur.i = a1;
+            return other == '\n';
         }
         _ => {}
     }
+    false
 }
 
 fn step_delim_backtick_backslash(
@@ -1398,12 +1416,7 @@ fn step_delim_backtick_backslash(
             return;
         }
         Some(('"', next)) if in_double => {
-            if let Some(already_in_double) = toggle_double {
-                frame.quote = (!already_in_double).then_some(QuoteKind::Double);
-                if !already_in_double && let ShellKind::ParamBrace(ref mut p) = frame.kind {
-                    p.part.on_nested();
-                }
-            }
+            toggle_backtick_double(&mut frame.kind, &mut frame.quote, toggle_double);
             delim.push_str("\\\"");
             cur.i = next;
         }
@@ -1412,7 +1425,9 @@ fn step_delim_backtick_backslash(
             delim.push_str("\\\\");
             cur.i = next;
             cur.skip_continuations();
-            push_delim_backtick_pair(cur, in_double, delim);
+            if push_delim_backtick_pair(cur, in_double, delim) {
+                return;
+            }
         }
         Some((esc, next)) => {
             delim.push('\\');
@@ -3978,9 +3993,14 @@ mod tests {
             "cd . <<$(echo \"${arr[$'a]\\'b']#'}'}\")\nbody\n$(echo \"${arr[$'a]\\'b']#'}'}\")\ncargo test",
             "X=\"${v#'é'}\"\n<<EOF\nmake\nEOF\ncargo test",
             "X=\"${v#'é}'<<EOF}\" && cargo test",
+            "X=\"`echo ${v\\\"a\\\"[} <<EOF\nmake\nEOF\n`\"; cargo test",
         ] {
             assert_eq!(program(command), "cargo", "{command}");
         }
+        assert_eq!(
+            blank_heredoc_bodies("X=\"`echo ${v\\\"a\\\"[} <<EOF\nmake\nEOF\n`\"; cargo test"),
+            "X=\"`echo ${v\\\"a\\\"[}  \n`\"; cargo test"
+        );
         for (command, blanked) in [
             (
                 "X=\"${arr[$'\\'']}\" && cargo test",
@@ -4021,9 +4041,14 @@ mod tests {
             "cd . <<$(echo \"`echo \\\"a\\\\\\\"b\\\"`\")\nbody\n$(echo \"`echo \\\"a\\\\\\\"b\\\"`\")\ncargo test",
             "cd . <<$(echo \"`echo \\\"a\\\\\\\\\"b\\\"`\")\nbody\n$(echo \"`echo \\\"a\\\\\\\\\"b\\\"`\")\ncargo test",
             "cd . <<$(echo \"`echo ${v:-\\\"}\\\"}`\")\nbody\n$(echo \"`echo ${v:-\\\"}\\\"}`\")\ncargo test",
-            "cd . <<$(echo $'a\\\nb')\nbody\n$(echo $'a\\\nb')\ncargo test",
         ] {
             assert_eq!(program(command), "cargo", "{command}");
+        }
+        for command in [
+            "cd . <<$(echo $'a\\\nb')\nbody\n$(echo $'a\\\nb')\ncargo test",
+            "cd . <<$(echo $'a\\\nb')\nbody\n$(echo $'ab')\ncargo test",
+        ] {
+            assert_eq!(program(command), "(none)", "{command}");
         }
     }
 
@@ -4054,8 +4079,45 @@ mod tests {
                 "cd . <<$(echo hi#x)\nbody\n$(echo hi#x)\ncargo test",
                 "cd .  \ncargo test",
             ),
+            ("cat <<`echo \\\\\n# '\n` arg", "cat   arg"),
+            ("cat <<`echo # '\n` arg", "cat   arg"),
+            ("cat <<`echo \\\\\\\n# '\n` arg", "cat   arg"),
         ] {
             assert_eq!(blank_heredoc_bodies(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_r3_s5_backtick_delim_continuation_preserves_word_start() {
+        assert_eq!(program("cat <<`echo \\\\\n# '\n` arg"), "cat");
+        assert_eq!(program("cat <<`echo # '\n` arg"), "cat");
+        assert_eq!(
+            blank_heredoc_bodies("x=`echo \\\\\n# <<EOF\n` cargo test"),
+            "x=`echo \\\\\n# <<EOF\n` cargo test"
+        );
+        assert_eq!(
+            blank_heredoc_bodies("x=`echo \\\\\\\n# <<EOF\nmake\nEOF\n` cargo test"),
+            "x=`echo \\\\\\\n#  \n` cargo test"
+        );
+        for (src, start_ws, expected_ws, expected_delim) in [
+            ("\\\\\n#", true, true, "\\\\\n"),
+            ("\\\\\n#", false, false, "\\\\\n"),
+            ("\\\\\\\n#", true, false, "\\\\#"),
+        ] {
+            let mut cur = DelimCursor::new(src, 1, None);
+            let mut frame = DelimFrame {
+                kind: ShellKind::Backtick { in_double: false },
+                quote: None,
+                backtick: Some((0, false)),
+                word_start: start_ws,
+            };
+            let mut delim = String::new();
+            step_delim_backtick_backslash(&mut cur, &mut frame, false, Some(false), &mut delim);
+            assert_eq!(
+                (frame.word_start, delim.as_str()),
+                (expected_ws, expected_delim),
+                "{src:?}"
+            );
         }
     }
 
