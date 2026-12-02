@@ -4500,6 +4500,8 @@ mod tests {
             "nix --option extra-substituters search build",
             "nix -e search",
             "nix shell nixpkgs#cargo -c cargo build",
+            "nix\t-f search build",
+            "nix\tsearch nixpkgs jq",
         ] {
             assert_eq!(
                 rewrite_command_no_prefixes(command, &[]),
@@ -4540,10 +4542,19 @@ mod tests {
                 "{command}"
             );
         }
-        assert!(matches!(
-            classify_command("nix -f search build"),
-            Classification::Unsupported { .. }
-        ));
+        for command in [
+            "nix -f search build",
+            "nix\t-f search build",
+            "nix\tsearch nixpkgs jq",
+        ] {
+            assert!(
+                matches!(
+                    classify_command(command),
+                    Classification::Unsupported { .. }
+                ),
+                "{command}"
+            );
+        }
     }
 
     #[test]

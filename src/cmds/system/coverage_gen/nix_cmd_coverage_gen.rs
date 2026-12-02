@@ -92,9 +92,10 @@ fn check_long_description_cap_cut() {
     assert!(render_search(block, false, |_, _| None).starts_with("Nix: 24 results"));
 }
 
-/// The capture the runner hands over when stdout passes the cap: it skips
-/// each line that no longer fits and keeps shorter ones after it
-/// (src/core/stream.rs, CaptureOnly).
+/// `render_search` reports `"at least "` conservatively once stdout reaches
+/// `RAW_CAP - CAPTURE_MARGIN` (`run_search` captures uncapped via
+/// `exec_capture_stdin_with_relay`, while `render_search` still handles
+/// `CaptureOnly`-style line skips at `RAW_CAP` defensively).
 #[test]
 fn count_is_a_lower_bound_at_the_capture_cap() {
     check_split_entry_cap_cut();

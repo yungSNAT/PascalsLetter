@@ -3,13 +3,15 @@
 //! `--trace-function-calls`, is passed through.
 //!
 //! A broad `nix search` lists tens of thousands of packages over three lines
-//! each. The filter reads nix's stdout only and keeps one line per package:
-//! the first 20, with a count of the rest (a lower bound when nix failed or
-//! its stdout came within 64 KiB of the runner's 10 MiB capture) and a recall
-//! hint (which brings back as many as the recovery store's size limit holds).
-//! stderr (errors, warnings, traces, nix 2.35's per-attribute progress) is
-//! left to the runner, which forwards it on stderr: whole when the search
-//! fails or stderr is short, its last lines and a recall hint otherwise.
+//! each. `run_search` captures both streams uncapped via
+//! `stream::exec_capture_stdin_with_relay` so `\r` is preserved; the filter
+//! reads nix's stdout only and keeps one line per package: the first 20, with
+//! a count of the rest (conservatively marked `"at least "` when nix failed or
+//! stdout reaches within 64 KiB of `RAW_CAP`, 10 MiB) and a recall hint (up to
+//! the recovery store's `max_entry_bytes` limit). stderr (errors, warnings,
+//! traces, nix 2.35's per-attribute progress) is forwarded on stderr: whole
+//! when the search fails or stderr is short, its last lines and a recall hint
+//! otherwise.
 
 use crate::core::arg_tokenizer::{Dialect, TokenKind, ValueSpec, tokenize_grammar};
 use crate::core::args_utils::restore_double_dash;
@@ -25,9 +27,11 @@ use std::ffi::OsString;
 use std::io::Write;
 
 const MAX_SEARCH_RESULTS: usize = CAP_LIST;
-/// stdout this close to the runner's capture cap may have lost its tail, so
-/// the result count is reported as a lower bound. A line longer than this (a
-/// flake description over 64 KiB) skipped at the cap can still go unnoticed.
+/// Conservative threshold margin below [`RAW_CAP`] (10 MiB) where
+/// `render_search` prefixes the count with `"at least "`.
+/// `run_search` uses [`stream::exec_capture_stdin_with_relay`] without capping
+/// stdout or stderr at `RAW_CAP`, while the recall store bounds retained
+/// entries at `max_entry_bytes`.
 const CAPTURE_MARGIN: usize = 64 * 1024;
 
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
@@ -257,7 +261,9 @@ fn render_search(
     }
     let total = entries.len();
     let shown = total.min(MAX_SEARCH_RESULTS);
-    // The count is a floor when capture dropped the tail or nix failed partway.
+    // Conservative floor when nix failed partway or stdout reaches within
+    // CAPTURE_MARGIN of RAW_CAP (`exec_capture_stdin_with_relay` captures
+    // uncapped, whereas the recall store bounds entries at `max_entry_bytes`).
     let at_least = if failed || stdout.len() + CAPTURE_MARGIN >= RAW_CAP {
         "at least "
     } else {
