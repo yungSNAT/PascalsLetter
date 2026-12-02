@@ -607,6 +607,62 @@ fn bench_runs_the_matching_chain_or_says_why_nothing_matches() {
 }
 
 #[test]
+fn post_tool_hook_records_matching_shadow_candidate_without_rewriting_output() {
+    let home = Home::with_pipeline(
+        r#"[pipeline]
+name = "live"
+
+[[hook.after_tool.shell]]
+name = "keep-original"
+action = "passthrough"
+"#,
+    );
+    home.write(
+        "config/pipelines/shadow/trial.toml",
+        r#"[pipeline]
+name = "trial"
+
+[[hook.after_tool.shell]]
+name = "deduplicate-probe"
+when = { command_matches = "shadow-attribution-probe" }
+use = ["dedup"]
+"#,
+    );
+    home.ok(&["pipeline", "eval", "trial", "--start"]);
+
+    let repeated = "a repeated warning from a synthetic build fixture\n".repeat(40);
+    for command in ["other-probe", "shadow-attribution-probe"] {
+        let input = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": repeated, "stderr": ""}
+        });
+        let input = home.write("posttool.json", &input.to_string());
+        let stdin = Stdio::from(std::fs::File::open(input).unwrap());
+        let output = Home::run(home.command(&["hook", "claude"]), stdin);
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+        assert!(output.stdout.is_empty(), "{}", output.stdout);
+    }
+
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join("rtk/history.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (calls, tokens_in, tokens_out): (i64, i64, i64) = db
+        .query_row(
+            "SELECT calls, tokens_in, tokens_out FROM engine_attribution
+             WHERE site = 'shadow' AND kind = 'pipeline' AND name = 'trial'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert!(tokens_in > tokens_out, "{tokens_in} in, {tokens_out} out");
+}
+
+#[test]
 fn eval_compares_a_measured_candidate_with_the_active_pipeline() {
     let home = Home::new();
     let out = home.ok(&["pipeline", "eval", "cand"]);
