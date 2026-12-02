@@ -32,7 +32,7 @@ use cmds::rust::{cargo_cmd, runner};
 use cmds::scala::sbt_cmd;
 use cmds::system::{
     ast_grep_cmd, ctest_cmd, deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls,
-    pipe_cmd, read, search, summary, tree, wc_cmd,
+    nix_cmd, pipe_cmd, read, search, summary, tree, wc_cmd,
 };
 
 use anyhow::{Context, Result};
@@ -675,6 +675,13 @@ enum Commands {
     /// Next.js build with compact output
     Next {
         /// Next.js build arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Nix search with compact output. Every other nix command passes through.
+    Nix {
+        /// Arguments passed to nix
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -3463,6 +3470,8 @@ fn run_cli() -> Result<i32> {
 
         Commands::Next { args } => next_cmd::run(&args, cli.verbose)?,
 
+        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
+
         Commands::Ng { args } => ng_cmd::run(&args, cli.verbose)?,
 
         Commands::Lint { args } => lint_cmd::run(None, &args, cli.verbose)?,
@@ -4148,6 +4157,7 @@ fn runs_its_namesake(cmd: &Commands) -> bool {
                 | Commands::Ctest { .. }
                 | Commands::GolangciLint { .. }
                 | Commands::Docker { .. }
+                | Commands::Nix { .. }
         ),
     }
 }
@@ -4218,6 +4228,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prisma { .. }
             | Commands::Tsc { .. }
             | Commands::Next { .. }
+            | Commands::Nix { .. }
             | Commands::Ng { .. }
             | Commands::Lint { .. }
             | Commands::Prettier { .. }
@@ -4292,6 +4303,8 @@ mod tests {
         assert!(namesake(&["rtk", "oc", "logs", "p", "-c", "c"]));
         assert!(!namesake(&["rtk", "kubectl", "pods"]));
         assert!(!namesake(&["rtk", "oc", "services"]));
+        assert!(namesake(&["rtk", "nix", "search", "nixpkgs", "jq"]));
+        assert!(namesake(&["rtk", "nix", "build", "nixpkgs#hello"]));
     }
 
     #[test]
@@ -4880,6 +4893,7 @@ mod tests {
             "prisma",
             "tsc",
             "next",
+            "nix",
             "ng",
             "lint",
             "prettier",
