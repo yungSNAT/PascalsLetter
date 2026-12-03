@@ -103,6 +103,280 @@ fn show_explains_why_a_legacy_hook_needs_an_upgrade() {
     }
 }
 
+#[test]
+fn show_reports_project_instructions_and_cursor_script_permissions() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = common::tempdir();
+    let instructions = home.path().join("project/CLAUDE.md");
+    fs::create_dir(home.path().join("project")).expect("create the fixture project");
+    let hooks = home.path().join(".cursor/hooks");
+    fs::create_dir_all(&hooks).expect("create the fixture hooks directory");
+    let script = hooks.join("rtk-rewrite.sh");
+    let contents = "#!/bin/sh\nexit 0\n";
+    fs::write(&script, contents).expect("write the fixture hook");
+
+    for (text, mode, local, cursor) in [
+        (
+            "Use rtk for read commands.\n",
+            0o600,
+            "Local (./CLAUDE.md): rtk enabled",
+            "NOT executable",
+        ),
+        (
+            "Keep a copy of the ledger.\n",
+            0o700,
+            "Local (./CLAUDE.md): exists but rtk not configured",
+            "(legacy script — run `rtk init -g --agent cursor` to upgrade)",
+        ),
+    ] {
+        fs::write(&instructions, text).expect("write project instructions");
+        fs::set_permissions(&script, fs::Permissions::from_mode(mode)).expect("set fixture mode");
+        let show = run(home.path(), &["init", "--show"]);
+        assert!(show.contains(local), "{show}");
+        let hook_status = show
+            .lines()
+            .find(|line| line.contains("Cursor hook:"))
+            .expect("show Cursor hook status");
+        assert!(hook_status.contains(cursor), "{show}");
+        assert_eq!(
+            fs::read_to_string(&script).expect("read fixture hook"),
+            contents
+        );
+        assert_eq!(
+            fs::read_to_string(&instructions).expect("read project instructions"),
+            text
+        );
+    }
+}
+
+#[test]
+fn dry_run_describes_the_existing_legacy_tee_state() {
+    use std::fs;
+
+    let notices = [
+        "Recent tee .log files were found",
+        "Legacy [tee] config detected",
+        "Legacy [tee] values are still applied",
+    ];
+    for (contents, has_log, expected) in [
+        ("[retriever]\nmode = \"sqlite\"\n", true, notices[0]),
+        ("[tee]\nenabled = true\n", false, notices[1]),
+        (
+            "[retriever]\nretention_days = 90\n\n[tee]\nmax_files = 100\n",
+            false,
+            notices[2],
+        ),
+    ] {
+        let home = common::tempdir();
+        let config_root = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".config"
+        };
+        let config = home.path().join(config_root).join("rtk/config.toml");
+        fs::create_dir_all(config.parent().expect("config directory"))
+            .expect("create the fixture configuration directory");
+        fs::write(&config, contents).expect("write recovery settings");
+        if has_log {
+            let log = home.path().join("rtk/tee/ledger.log");
+            fs::create_dir_all(log.parent().expect("tee directory")).expect("create tee fixture");
+            fs::write(&log, "Recover this output.\n").expect("write a recent log");
+        }
+
+        let output = run(home.path(), &["init", "-g", "--dry-run", "--no-patch"]);
+        for notice in notices {
+            assert_eq!(output.contains(notice), notice == expected, "{output}");
+        }
+        assert_eq!(
+            fs::read_to_string(&config).expect("read recovery settings"),
+            contents
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn init_records_the_terminal_telemetry_choice_and_does_not_ask_again() {
+    use std::fs;
+
+    for (answer, accepted, message) in [
+        (b" YeS \n".as_slice(), true, "Telemetry enabled."),
+        (b"\n".as_slice(), false, "Telemetry disabled."),
+    ] {
+        let home = common::tempdir();
+        let data = home.path().join("rtk");
+        fs::create_dir_all(&data).expect("create the fixture data directory");
+        // Keep the ping scheduler idle even in builds with a telemetry URL.
+        fs::write(data.join(".telemetry_last_ping"), b"").expect("mark a recent ping");
+        let config = home.path().join(".config/rtk/config.toml");
+        let terminal_init = || {
+            let mut rtk = common::rtk_command_in(home.path());
+            rtk.args(["init", "-g", "--auto-patch"])
+                .env_remove("RTK_TELEMETRY_DISABLED");
+            rtk
+        };
+
+        let first = common::tty::run(terminal_init(), answer);
+        assert!(first.success, "{}\n{}", first.screen, first.stderr);
+        assert!(
+            first.stderr.contains("Enable anonymous telemetry? [y/N]"),
+            "{}",
+            first.stderr
+        );
+        assert!(first.stderr.contains(message), "{}", first.stderr);
+
+        let saved = fs::read_to_string(&config).expect("read saved consent");
+        let parsed: toml::Value = toml::from_str(&saved).expect("parse saved config");
+        let telemetry = &parsed["telemetry"];
+        assert_eq!(telemetry["enabled"].as_bool(), Some(accepted));
+        assert_eq!(telemetry["consent_given"].as_bool(), Some(accepted));
+        let consent_date = telemetry["consent_date"]
+            .as_str()
+            .expect("record the consent date")
+            .parse::<toml::value::Datetime>()
+            .expect("parse the consent timestamp");
+        assert!(
+            consent_date.date.is_some()
+                && consent_date.time.is_some()
+                && consent_date.offset.is_some(),
+            "expected a dated timestamp with an offset: {consent_date}"
+        );
+
+        let again = common::tty::run(terminal_init(), if accepted { b"n\n" } else { b"y\n" });
+        assert!(again.success, "{}\n{}", again.screen, again.stderr);
+        assert!(
+            !again.stderr.contains("Enable anonymous telemetry?"),
+            "{}",
+            again.stderr
+        );
+        assert_eq!(
+            fs::read_to_string(&config).expect("read saved consent"),
+            saved
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "engine"))]
+mod onramp {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn registered_home(home: &Path) -> std::path::PathBuf {
+        run(home, &["init", "-g", "--auto-patch"]);
+        let settings = home.join(".claude/settings.json");
+        let bytes = fs::read(&settings).expect("read registered settings");
+        let mut root: serde_json::Value = serde_json::from_slice(&bytes).expect("parse settings");
+        root["env"] = serde_json::json!({"ANTHROPIC_BASE_URL": "https://gateway.example.test"});
+        fs::write(
+            &settings,
+            serde_json::to_vec(&root).expect("serialise settings"),
+        )
+        .expect("write fixture gateway settings");
+
+        // The on-ramp checks that the package is installed before asking.
+        // The fixture cannot start a daemon.
+        let bin = home.join("bin");
+        fs::create_dir(&bin).expect("create a fixture bin directory");
+        let built = common::rtk_command();
+        fs::copy(built.get_program(), bin.join("rtk")).expect("copy the built rtk");
+        let proxy = bin.join("rtk-proxy");
+        fs::write(&proxy, "#!/bin/sh\nexit 91\n").expect("write a stub proxy");
+        fs::set_permissions(proxy, fs::Permissions::from_mode(0o700))
+            .expect("mark stub executable");
+        settings
+    }
+
+    fn init(home: &Path, replies: &[u8]) -> common::tty::Run {
+        let bin = home.join("bin");
+        let mut rtk = Command::new(bin.join("rtk"));
+        common::isolate_rtk_in(&mut rtk, home);
+        rtk.args(["init", "-g"]).env("PATH", bin);
+        let output = common::tty::run(rtk, replies);
+        assert!(output.success, "{}\n{}", output.screen, output.stderr);
+        assert!(
+            output.stderr.contains("Replace it with the RTK proxy?"),
+            "{}",
+            output.stderr
+        );
+        output
+    }
+
+    #[test]
+    fn declining_proxy_replacement_or_entering_an_invalid_choice_preserves_routing() {
+        for (replies, message) in [
+            (b"n\n\n".as_slice(), "Skipped — enable later"),
+            (
+                b"yes\n4\n\n".as_slice(),
+                "Unrecognized `4` — nothing changed",
+            ),
+        ] {
+            let home = common::tempdir();
+            let settings = registered_home(home.path());
+            let before = fs::read(&settings).expect("read fixture gateway settings");
+
+            let result = init(home.path(), replies);
+            assert!(result.screen.contains(message), "{}", result.screen);
+            assert_eq!(fs::read(&settings).expect("read gateway settings"), before);
+            assert!(!home.path().join(".config/rtk/pipeline.toml").exists());
+        }
+    }
+
+    #[test]
+    fn accepting_delegation_creates_a_pipeline_and_preserves_an_existing_one() {
+        for existing in [
+            None,
+            Some("schema_version = 1\n\n[pipeline]\nextends = \"rtk:default\"\n"),
+        ] {
+            let home = common::tempdir();
+            let settings = registered_home(home.path());
+            let before = fs::read(&settings).expect("read fixture gateway settings");
+            let pipeline = home.path().join(".config/rtk/pipeline.toml");
+            if let Some(contents) = existing {
+                fs::write(&pipeline, contents).expect("write fixture pipeline");
+            }
+
+            let result = init(home.path(), b"n\ny\n");
+            assert!(
+                result.stderr.contains("Delegate oversize reads"),
+                "{}",
+                result.stderr
+            );
+            assert_eq!(fs::read(&settings).expect("read gateway settings"), before);
+            let contents = fs::read_to_string(&pipeline).expect("read pipeline");
+            if let Some(previous) = existing {
+                assert_eq!(contents, previous);
+                assert!(
+                    result
+                        .screen
+                        .contains("Merge this into your pipeline.toml:"),
+                    "{}",
+                    result.screen
+                );
+            } else {
+                let parsed: toml::Value = toml::from_str(&contents).expect("parse adoption file");
+                assert_eq!(
+                    parsed["pipeline"]["extends"].as_str(),
+                    Some("rtk:delegate-reads")
+                );
+                assert_eq!(
+                    parsed["task"]["bulk-read"]["upstream"].as_str(),
+                    Some("flash")
+                );
+                assert!(
+                    result
+                        .screen
+                        .contains("created with the rtk:delegate-reads adoption block"),
+                    "{}",
+                    result.screen
+                );
+            }
+        }
+    }
+}
+
 /// `rtk init -g --auto-patch` under a user pipeline that needs no hook event,
 /// with `settings` as an existing settings.json: the home and init's stdout.
 #[cfg(feature = "engine")]
