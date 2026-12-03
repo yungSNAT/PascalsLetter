@@ -274,7 +274,8 @@ mod onramp {
         // The fixture cannot start a daemon.
         let bin = home.join("bin");
         fs::create_dir(&bin).expect("create a fixture bin directory");
-        fs::copy(env!("CARGO_BIN_EXE_rtk"), bin.join("rtk")).expect("copy the built rtk");
+        let built = common::rtk_command();
+        fs::copy(built.get_program(), bin.join("rtk")).expect("copy the built rtk");
         let proxy = bin.join("rtk-proxy");
         fs::write(&proxy, "#!/bin/sh\nexit 91\n").expect("write a stub proxy");
         fs::set_permissions(proxy, fs::Permissions::from_mode(0o700))
