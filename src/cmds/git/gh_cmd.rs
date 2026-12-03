@@ -877,14 +877,17 @@ fn format_run_view(stdout: &str, run_id: &str) -> String {
         out.push_str(&format!("Workflow Run #{}\n", run_id));
     }
     for line in stdout.lines() {
-        if line.contains("JOBS") {
+        if line.trim() == "JOBS" {
             in_jobs = true;
-        }
-        if in_jobs {
-            if line.contains('✓') || line.contains("success") {
-                continue;
+        } else if in_jobs {
+            // Annotations after the job list can also start with X.
+            if line.trim().is_empty() {
+                break;
             }
-            if line.contains("[x]") || line.contains("fail") {
+            let legacy_failure = (line.contains("[x]") || line.contains("fail"))
+                && !line.contains('✓')
+                && !line.contains("success");
+            if line.starts_with("X ") || legacy_failure {
                 out.push_str(&format!("  [FAIL] {}\n", line.trim()));
             }
         } else if line.contains("Status:") || line.contains("Conclusion:") {
@@ -1415,6 +1418,15 @@ mod tests {
     #[test]
     fn test_run_view_no_passthrough_empty() {
         assert!(!should_passthrough_run_view(&[]));
+    }
+
+    #[test]
+    fn run_view_keeps_indented_legacy_failures_and_trusts_the_job_marker() {
+        let jobs = "  JOBS  \n  [x] build\n✓ failure cases\nX success cases\n \nX annotation\n";
+        assert_eq!(
+            format_run_view(jobs, "17"),
+            "Workflow Run #17\n  [FAIL] [x] build\n  [FAIL] X success cases\n"
+        );
     }
 
     #[test]
@@ -1955,6 +1967,18 @@ ___
         });
         let out = format_pr_view(&json);
         assert!(!out.contains("(body contained only badges/images/comments)"));
+    }
+
+    #[test]
+    fn an_issue_without_a_body_has_no_description_or_elision_notice() {
+        let issue = serde_json::json!({
+            "number": 4, "title": "Bad total", "state": "OPEN", "body": "",
+            "author": {"login": "sam"}, "url": "https://example.test/4"
+        });
+        assert_eq!(
+            format_issue_view(&issue),
+            "[open] Issue #4: Bad total\n  Author: @sam\n  Status: OPEN\n  URL: https://example.test/4\n"
+        );
     }
 
     #[test]
