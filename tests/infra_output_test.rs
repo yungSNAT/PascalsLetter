@@ -23,7 +23,9 @@ fn plan() -> String {
             "  # aws_instance.web[{i}] will be created\n  + resource \"aws_instance\" \"web\" {{\n      + ami = \"ami-0abc\"\n      + id  = (known after apply)\n    }}\n\n"
         ));
     }
-    out.push_str(&format!("Plan: {RESOURCES} to add, 0 to change, 0 to destroy.\n"));
+    out.push_str(&format!(
+        "Plan: {RESOURCES} to add, 0 to change, 0 to destroy.\n"
+    ));
     out
 }
 
@@ -43,11 +45,8 @@ fn run(dir: &Path, tool: &str, arg: &str, body: &str) -> String {
     let out_file = dir.join(format!("{tool}.out"));
     std::fs::write(&out_file, body).expect("write stub output");
     let stub = dir.join(tool);
-    std::fs::write(
-        &stub,
-        format!("#!/bin/sh\ncat '{}'\n", out_file.display()),
-    )
-    .expect("write stub");
+    std::fs::write(&stub, format!("#!/bin/sh\ncat '{}'\n", out_file.display()))
+        .expect("write stub");
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
     let path = format!(
         "{}:{}",
