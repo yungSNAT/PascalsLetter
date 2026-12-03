@@ -618,12 +618,30 @@ fn format_crate_info(name: &str, version: &str, fallback: &str) -> String {
     }
 }
 
+/// Status/section prefixes that end any preceding `cargo install` warning block.
+const INSTALL_BOUNDARY_PREFIXES: &[&str] = &[
+    "Compiling",
+    "Downloading",
+    "Downloaded",
+    "Locking",
+    "Updating",
+    "Adding",
+    "Finished",
+    "Blocking waiting for file lock",
+    "Installing",
+    "Installed",
+    "Replacing",
+    "Replaced",
+    "Ignored package",
+];
+
 /// Filter cargo install output - strip dep compilation, keep installed/replaced/errors
 fn filter_cargo_install(output: &str) -> String {
     let mut errors: Vec<String> = Vec::new();
     let mut error_count = 0;
     let mut compiled = 0;
     let mut in_error = false;
+    let mut in_warning = false;
     let mut current_error = Vec::new();
     let mut installed_crate = String::new();
     let mut installed_version = String::new();
@@ -633,6 +651,25 @@ fn filter_cargo_install(output: &str) -> String {
 
     for line in output.lines() {
         let trimmed = line.trim_start();
+        if in_warning {
+            let boundary = line.trim().is_empty()
+                || line.starts_with("warning:")
+                || line.starts_with("warning[")
+                || line.starts_with("error[")
+                || line.starts_with("error:")
+                || INSTALL_BOUNDARY_PREFIXES
+                    .iter()
+                    .any(|prefix| trimmed.starts_with(prefix));
+            if boundary {
+                in_warning = false;
+                if line.trim().is_empty() {
+                    continue;
+                }
+            } else {
+                replaced_lines.push(line.to_string());
+                continue;
+            }
+        }
 
         // Strip noise: dep compilation, downloading, locking, etc.
         // Cargo names the package it installs before compiling it. Match the
@@ -698,11 +735,12 @@ fn filter_cargo_install(output: &str) -> String {
             continue;
         }
 
-        // Keep: actionable warnings (e.g., "be sure to add `/path` to your PATH")
+        // Keep: actionable warnings and their diagnostic block (location, snippet, note, help)
         // Skip summary lines like "warning: `crate` generated N warnings"
-        if line.starts_with("warning:") {
+        if line.starts_with("warning:") || line.starts_with("warning[") {
             if !(line.contains("generated") && line.contains("warning")) {
                 replaced_lines.push(line.to_string());
+                in_warning = true;
             }
             continue;
         }
@@ -3004,6 +3042,48 @@ warning: be sure to add `/tmp/t/root/bin` to your PATH to be able to run the ins
         // Path-based install: crate info not extracted from path
         assert!(result.contains("cargo install"), "got: {}", result);
         assert!(result.contains("1 deps compiled"), "got: {}", result);
+    }
+
+    /// Real `cargo install --path` warning block from cargo 1.100.1 (`unused_dependencies`):
+    /// location, snippet, note and help lines stay with `warning:`, while `generated N warning` drops.
+    #[test]
+    fn test_filter_cargo_install_keeps_warning_block_lines() {
+        let output = "\
+   Installing app v0.1.0 (/tmp/pkg)
+   Compiling unused-dep v0.1.0 (/tmp/dep)
+   Compiling app v0.1.0 (/tmp/pkg)
+warning: unused dependency `unused-dep`
+ --> Cargo.toml:7:1
+  |
+7 | unused-dep = { path = \"../dep\" }
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `unused-dep`
+warning: `app` (manifest) generated 1 warning
+warning[unused_variables]: unused variable: `x`
+ --> src/main.rs:1:17
+
+    Finished `release` profile [optimized] target(s) in 1.87s
+  Installing /tmp/root/bin/app
+   Installed package `app v0.1.0 (/tmp/pkg)` (executable `app`)
+warning: be sure to add `/tmp/root/bin` to your PATH to be able to run the installed binaries
+";
+        let result = filter_cargo_install(output);
+        for expected in [
+            "warning: unused dependency `unused-dep`",
+            "--> Cargo.toml:7:1",
+            "cargo::unused_dependencies",
+            "consider removing the dependency on `unused-dep`",
+            "warning[unused_variables]",
+            "--> src/main.rs:1:17",
+            "to your PATH",
+        ] {
+            assert!(result.contains(expected), "missing {expected:?}: {result}");
+        }
+        assert!(
+            !result.contains("generated 1 warning"),
+            "summary should be skipped: {result}"
+        );
     }
 
     #[test]

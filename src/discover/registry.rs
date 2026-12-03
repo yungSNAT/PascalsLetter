@@ -3,6 +3,7 @@
 // A tool's flag grammar lives with its filter, next to the `run` grammar defined as its superset,
 // so discover borrows golangci-lint's table from `cmds` rather than moving it into `core`.
 use crate::cmds::go::golangci_cmd;
+use crate::cmds::system::nix_cmd;
 use crate::cmds::system::search::{Engine, is_bare_file_list};
 use crate::core::arg_tokenizer::{self, Dialect, TokenKind as ArgTokenKind, ValueSpec};
 use crate::core::utils::composer_bin_dirs;
@@ -104,22 +105,28 @@ static GIT_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
 static PNPM_GLOBAL_OPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:-r|--recursive|-w|--workspace-root|--filter(?:=\S+|\s+\S+)|-F(?:=\S+|\s+\S+))\s+)+").unwrap()
 });
-// Issue #1362: each capture expects a SINGLE file argument (`\S+$`). Multi-file
+/// One operand: a single- or double-quoted word (which may hold spaces) or one
+/// unquoted token. `is_single_file_operand` decides whether it is safe.
+const OPERAND: &str = r#"('[^']*'|"[^"]*"|\S+)"#;
+// Issue #1362: each capture expects a SINGLE file argument (`OPERAND$`). Multi-file
 // invocations like `head -3 a b c` fail to match so the segment is passed through
 // to the native `head`/`tail` binary — which already handles multi-file with
 // `==> name <==` banners that a single `rtk read` window cannot reproduce.
-static HEAD_N: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^head\s+-(\d+)\s+(\S+)$").unwrap());
+static HEAD_N: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+-(\d+)[ \t]+{OPERAND}$")).unwrap());
 static HEAD_LINES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^head\s+--lines=(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+--lines=(\d+)[ \t]+{OPERAND}$")).unwrap());
 // `-n N` and `--lines N` are the spellings `tail` already accepted below; `head`
 // silently fell through to no rewrite at all without them.
 static HEAD_N_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^head\s+-n\s+(\d+)\s+(\S+)$").unwrap());
-static HEAD_LINES_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^head\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+-n[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap());
+static HEAD_LINES_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^head[ \t]+--lines[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap()
+});
 // Bare `head FILE` means ten lines, not the whole file. Restricted to a single
 // operand: multi-file and optioned forms stay with the native binary.
-static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^head\s+(\S+)$").unwrap());
+static HEAD_BARE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^head[ \t]+{OPERAND}$")).unwrap());
 
 /// Re-attach a trailing redirect to a rewritten head/tail command.
 ///
@@ -156,25 +163,45 @@ fn join_redirect_suffix(rewritten: &str, redirect_suffix: &str) -> String {
 /// and the operand is passed through unchanged. Unicode alphanumerics stay
 /// eligible so non-ASCII filenames still route.
 ///
-/// The cost is deliberate: a quoted literal like `'literal*.txt'` also stays
-/// native even though the quoting would prevent expansion. Losing a rewrite is
-/// recoverable; changing what the user's command does is not.
+/// A whole-word quoted operand is accepted when its body cannot expand or
+/// escape: no `$`, backtick, `!` or backslash (fish reads `\'` inside single
+/// quotes), and no leading `-`. A backslash inside an unquoted token only
+/// escapes the next character (`C:\a.txt`), so it is kept except first, where
+/// `\--help` hides an option, and last, where it would escape the space before
+/// the flags this rewrite appends. The operand is passed through unchanged, so
+/// the shell gives `rtk read` the same word it would have given `head`. Losing a
+/// rewrite is recoverable; changing what the user's command does is not.
 fn is_single_file_operand(operand: &str) -> bool {
-    if operand.is_empty() || operand.starts_with('-') {
+    for quote in ['\'', '"'] {
+        if let Some(body) = operand
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return !body.is_empty()
+                && !body.starts_with('-')
+                && !body.contains(['\'', '"', '\\', '$', '`', '!']);
+        }
+    }
+    if operand.is_empty() || operand.starts_with(['-', '\\']) || operand.ends_with('\\') {
         return false;
     }
     operand.chars().all(|c| {
         c.is_alphanumeric()
-            || matches!(c, '.' | '_' | '/' | '-' | '~' | '+' | '@' | ':' | ',' | '=')
+            || matches!(
+                c,
+                '.' | '_' | '/' | '-' | '~' | '+' | '@' | ':' | ',' | '=' | '\\'
+            )
     })
 }
-static TAIL_N: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^tail\s+-(\d+)\s+(\S+)$").unwrap());
+static TAIL_N: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+-(\d+)[ \t]+{OPERAND}$")).unwrap());
 static TAIL_N_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^tail\s+-n\s+(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+-n[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap());
 static TAIL_LINES_EQ: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^tail\s+--lines=(\d+)\s+(\S+)$").unwrap());
-static TAIL_LINES_SPACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^tail\s+--lines\s+(\d+)\s+(\S+)$").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^tail[ \t]+--lines=(\d+)[ \t]+{OPERAND}$")).unwrap());
+static TAIL_LINES_SPACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^tail[ \t]+--lines[ \t]+(\d+)[ \t]+{OPERAND}$")).unwrap()
+});
 
 #[derive(Debug, Clone, Copy)]
 struct GolangciRunParts<'a> {
@@ -235,6 +262,8 @@ pub fn classify_command(cmd: &str) -> Classification {
         };
     // Match on the canonical Cargo command, but emit the original shell text when rewriting.
     let cmd_normalized = normalize_cargo_command(&cmd_normalized);
+    // Match on the canonical Nix subcommand while keeping global flags and `--` on rewrite.
+    let cmd_normalized = normalize_nix_command(&cmd_normalized);
     let cmd_clean = cmd_normalized.as_str();
 
     // Exclude cat/head/tail with redirect operators — these are writes, not reads (#315)
@@ -488,6 +517,27 @@ fn normalize_cargo_command(cmd: &str) -> String {
             let (word, offset) = (raw_words[index + 1], starts[index + 1]);
             return format!("cargo {}{}", command.as_str(), &cmd[offset + word.len()..]);
         }
+    }
+    cmd.to_owned()
+}
+
+fn normalize_nix_command(cmd: &str) -> String {
+    if cmd
+        .strip_prefix("nix")
+        .is_some_and(|tail| tail.starts_with(' '))
+    {
+        let (raw_words, starts) = words_and_spans(cmd);
+        let words: Vec<_> = raw_words[1..]
+            .iter()
+            .map(|word| resolve_word_text(word, false))
+            .collect();
+        return match nix_cmd::nix_operation_with_index(&words) {
+            Some(("search", index)) => {
+                let (word, offset) = (raw_words[index + 1], starts[index + 1]);
+                format!("nix search{}", &cmd[offset + word.len()..])
+            }
+            _ => "nix".to_owned(),
+        };
     }
     cmd.to_owned()
 }
@@ -2373,6 +2423,9 @@ fn tool_form(cmd_clean: &str, rtk_equivalent: &str) -> String {
     );
     if rtk_equivalent == "rtk cargo" {
         return normalize_cargo_command(&normalized);
+    }
+    if rtk_equivalent == "rtk nix" {
+        return normalize_nix_command(&normalized);
     }
     RULES
         .iter()
@@ -4413,6 +4466,113 @@ mod tests {
         }
     }
 
+    /// Only `nix search` is filtered: build, shell and eval output (builder logs,
+    /// inner commands, error locations) must reach the agent as nix printed it.
+    #[test]
+    fn test_rewrite_nix_search_only() {
+        for command in [
+            "nix --offline search nixpkgs jq",
+            "nix -L search nixpkgs jq",
+            "nix search nixpkgs jq",
+            "nix -- search nixpkgs jq",
+            "nix --offline -- search nixpkgs jq",
+            "nix -- search nixpkgs --json",
+            "nix -f flake.nix search jq",
+            "nix --option sandbox false search nixpkgs jq",
+            "nix --override-input nixpkgs path:/tmp search jq",
+            "nix --max-jobs 4 --eval-store daemon search nixpkgs jq",
+            "nix --argstr x search search nixpkgs jq",
+            "nix 'search' nixpkgs jq",
+            "nix 'search' build",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                Some(format!("rtk {command}")),
+                "{command}"
+            );
+        }
+        for command in [
+            "nix build nixpkgs#hello",
+            "nix eval --expr 1",
+            "nix flake show",
+            "nix searchx",
+            "nix 'search build'",
+            "nix \"search build\"",
+            "nix 'search;build'",
+            "nix -- 'search build'",
+            "nix -f 'search' build",
+            r"nix search\ build",
+            "nix -- --offline search nixpkgs jq",
+            "nix -f search build",
+            "nix -e search build",
+            "nix -I search build",
+            "nix --eval-store search build",
+            "nix --option extra-substituters search build",
+            "nix -e search",
+            "nix shell nixpkgs#cargo -c cargo build",
+            "nix\t-f search build",
+            "nix\tsearch nixpkgs jq",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                None,
+                "{command} must not be rewritten"
+            );
+        }
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "nix --offline -- search nixpkgs jq",
+                &["nix search".to_string()],
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git status", &["nix search".to_string()]),
+            Some("rtk git status".to_string())
+        );
+    }
+
+    #[test]
+    fn test_classify_nix_search_reports_subcmd_savings() {
+        for command in [
+            "nix search nixpkgs jq",
+            "nix --offline search nixpkgs jq",
+            "nix -- search nixpkgs jq",
+            "nix --offline -- search nixpkgs jq",
+            "nix -f flake.nix search jq",
+            "nix 'search' build",
+        ] {
+            assert_eq!(
+                classify_command(command),
+                Classification::Supported {
+                    rtk_equivalent: "rtk nix",
+                    category: "Infra",
+                    estimated_savings_pct: 90.0,
+                    status: RtkStatus::Existing,
+                },
+                "{command}"
+            );
+        }
+        for command in [
+            "nix 'search build'",
+            "nix \"search build\"",
+            "nix 'search;build'",
+            "nix -- 'search build'",
+            "nix -f 'search' build",
+            "nix -f search build",
+            "nix\t-f search build",
+            "nix\tsearch nixpkgs jq",
+        ] {
+            assert!(
+                matches!(
+                    classify_command(command),
+                    Classification::Unsupported { .. }
+                ),
+                "{command}"
+            );
+        }
+    }
+
     #[test]
     fn test_rewrite_playwright() {
         let commands = vec![
@@ -5527,6 +5687,70 @@ mod tests {
                 rewrite_command_no_prefixes(cmd, &[]),
                 Some(want.into()),
                 "must still rewrite: {}",
+                cmd
+            );
+        }
+    }
+
+    /// A quoted operand is one literal word when its body holds no expansion or
+    /// escape, and a backslash inside a path only escapes the next character, so
+    /// both reach `rtk read` as the same single file `head` would have read.
+    #[test]
+    fn test_rewrite_head_tail_quoted_and_backslash_paths() {
+        for (cmd, want) in [
+            (
+                "head -5 \"My Folder/a.txt\"",
+                "rtk read \"My Folder/a.txt\" --head-lines 5",
+            ),
+            (
+                "head -n 5 'My Folder/a.txt'",
+                "rtk read 'My Folder/a.txt' --head-lines 5",
+            ),
+            ("head 'a b.txt'", "rtk read 'a b.txt' --head-lines 10"),
+            (
+                "tail -n 3 \"logs/build 1.log\"",
+                "rtk read \"logs/build 1.log\" --tail-lines 3",
+            ),
+            ("head -5 C:\\a.txt", "rtk read C:\\a.txt --head-lines 5"),
+            (
+                "tail --lines=2 C:\\logs\\b.txt",
+                "rtk read C:\\logs\\b.txt --tail-lines 2",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(want.into()),
+                "must rewrite: {}",
+                cmd
+            );
+        }
+    }
+
+    /// Quoting that still expands, escapes or splits stays native.
+    #[test]
+    fn test_rewrite_head_tail_unsafe_quoting_stays_native() {
+        for cmd in [
+            "head -5 \"$HOME/a.txt\"",
+            "head -5 \"a`x`.txt\"",
+            "head -5 \"a\\\"b.txt\"",
+            "head -5 'a\"b.txt'",
+            "tail -n 2 \"a!b.txt\"",
+            "head -5 'a\\b.txt'",
+            "head -5 ''",
+            "head -5 \"\"",
+            "head -5 'a.txt'b",
+            "head -5 'a' 'b'",
+            "head -5 \"a b\" c",
+            "head -5 a\\",
+            "tail -n 2 \\a.txt",
+            "tail -n 2 '-n'",
+            "head -5\ra.txt",
+            "tail -n 2\ra.txt",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "must stay native: {}",
                 cmd
             );
         }

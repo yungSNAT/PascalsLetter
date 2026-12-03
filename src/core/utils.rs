@@ -256,46 +256,78 @@ pub fn ok_confirmation(action: &str, detail: &str) -> String {
     }
 }
 
-/// Extract exit code from a process output. Returns the actual exit code, or
-/// `128 + signal` per Unix convention when terminated by a signal (no exit code
-/// available). Falls back to 1 on non-Unix platforms.
-pub fn exit_code_from_output(output: &std::process::Output, label: &str) -> i32 {
-    match output.status.code() {
-        Some(code) => code,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = output.status.signal() {
-                    eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
-                    return 128 + sig;
-                }
-            }
-            eprintln!("[rtk] {}: process terminated by signal", label);
-            1
-        }
-    }
+/// The signal behind an exit `code` that an MSYS/Cygwin program reports to a native
+/// Windows parent when a signal killed it: `signal << 8`, e.g. 1536 for SIGABRT from
+/// Git for Windows' grep (rtk-ai/rtk#5073). A POSIX shell keeps only the low byte of an
+/// exit code, so passed through as is it reads as 0, success.
+#[cfg(any(windows, test))]
+fn msys_signal_code(code: i32) -> Option<i32> {
+    let sig = code >> 8;
+    (code & 0xFF == 0 && (1..=64).contains(&sig)).then_some(sig)
 }
 
-/// Extract exit code from an ExitStatus (for `.status()` calls, not `.output()`).
+/// Check the launched executable's imports only when the status could encode a signal.
+/// Native Windows programs can return the same numeric status.
+#[cfg(windows)]
+pub(crate) fn command_msys_signal(cmd: &Command, status: &std::process::ExitStatus) -> Option<i32> {
+    use object::{Object, read::ReadCache};
+
+    let sig = msys_signal_code(status.code()?)?;
+    let path = std::path::Path::new(cmd.get_program());
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return None;
+    }
+    let image = ReadCache::new(std::fs::File::open(path).ok()?);
+    let imports = object::File::parse(&image).ok()?.imports().ok()?;
+    imports
+        .iter()
+        .any(|import| {
+            import.library().eq_ignore_ascii_case(b"msys-2.0.dll")
+                || import.library().eq_ignore_ascii_case(b"cygwin1.dll")
+        })
+        .then_some(sig)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn command_msys_signal(_: &Command, _: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// Report signal diagnostics and preserve the command's exit code.
+pub(crate) fn exit_code_from_command(
+    cmd: &Command,
+    status: &std::process::ExitStatus,
+    label: &str,
+) -> i32 {
+    exit_code_with_signal(status, command_msys_signal(cmd, status), label)
+}
+
+/// Extract the exit code when only an `ExitStatus` is available.
 /// Returns the actual exit code, or `128 + signal` per Unix convention when
 /// terminated by a signal. Falls back to 1 on non-Unix platforms.
 pub fn exit_code_from_status(status: &std::process::ExitStatus, label: &str) -> i32 {
-    match status.code() {
-        Some(code) => code,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = status.signal() {
-                    eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
-                    return 128 + sig;
-                }
-            }
-            eprintln!("[rtk] {}: process terminated by signal", label);
-            1
-        }
+    exit_code_with_signal(status, None, label)
+}
+
+fn exit_code_with_signal(
+    status: &std::process::ExitStatus,
+    signal: Option<i32>,
+    label: &str,
+) -> i32 {
+    #[cfg(unix)]
+    let signal = signal.or_else(|| std::os::unix::process::ExitStatusExt::signal(status));
+    if let Some(sig) = signal {
+        eprintln!("[rtk] {}: process terminated by signal {}", label, sig);
+        return 128 + sig;
     }
+    status.code().unwrap_or_else(|| {
+        eprintln!("[rtk] {}: process terminated by signal", label);
+        1
+    })
 }
 
 /// Return the last `n` lines of output with a label, for use as a fallback
@@ -2084,6 +2116,16 @@ mod tests {
 
         // Nothing named and rtk may fetch: npx is the only runner that can.
         assert_eq!(exec_runner(None, MissingTool::Fetch), "npx");
+    }
+
+    #[test]
+    fn test_msys_signal_exit_code_decoding() {
+        assert_eq!(msys_signal_code(1536), Some(6));
+        assert_eq!(msys_signal_code(256), Some(1));
+        assert_eq!(msys_signal_code(64 << 8), Some(64));
+        for code in [0, 1, 255, 1537, 65 << 8, -256] {
+            assert_eq!(msys_signal_code(code), None, "code {code}");
+        }
     }
 }
 

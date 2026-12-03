@@ -51,6 +51,58 @@ fn an_accepted_settings_patch_is_reported_as_registered() {
     assert!(show.contains("[ok] Hook:"), "{show}");
 }
 
+#[test]
+fn show_distinguishes_empty_settings_from_invalid_json() {
+    let home = common::tempdir();
+    let claude = home.path().join(".claude");
+    std::fs::create_dir(&claude).expect("create Claude fixture directory");
+    let settings = claude.join("settings.json");
+
+    for (contents, expected) in [
+        (" \n", "[--] settings.json: empty"),
+        (
+            "{\"hooks\":",
+            "[warn] settings.json: exists but invalid JSON",
+        ),
+    ] {
+        std::fs::write(&settings, contents).expect("write fixture settings");
+        let show = run(home.path(), &["init", "--show"]);
+        assert!(show.contains(expected), "expected {expected:?} in {show}");
+        assert_eq!(
+            std::fs::read_to_string(&settings).expect("read fixture settings"),
+            contents
+        );
+    }
+}
+
+#[test]
+fn show_explains_why_a_legacy_hook_needs_an_upgrade() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = common::tempdir();
+    let hooks = home.path().join(".claude/hooks");
+    std::fs::create_dir_all(&hooks).expect("create fixture hooks directory");
+    let hook = hooks.join("rtk-rewrite.sh");
+    let guarded = "#!/bin/sh\n# rtk-hook-version: 2\ncommand -v rtk\ncommand -v jq\nrtk rewrite\n";
+
+    for (mode, script, expected) in [
+        (0o600, guarded, "NOT executable - run: chmod +x"),
+        (0o700, "#!/bin/sh\n", "outdated — run `rtk init -g`"),
+        (0o700, guarded, "legacy script v2 — run `rtk init -g`"),
+        (0o700, "#!/bin/sh\nrtk rewrite\n", "no guards - outdated"),
+    ] {
+        std::fs::write(&hook, script).expect("write fixture hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(mode))
+            .expect("set fixture hook mode");
+        let show = run(home.path(), &["init", "--show"]);
+        assert!(show.contains(expected), "expected {expected:?} in {show}");
+        assert!(
+            show.contains("[warn] Integrity: no baseline hash"),
+            "{show}"
+        );
+    }
+}
+
 /// `rtk init -g --auto-patch` under a user pipeline that needs no hook event,
 /// with `settings` as an existing settings.json: the home and init's stdout.
 #[cfg(feature = "engine")]
