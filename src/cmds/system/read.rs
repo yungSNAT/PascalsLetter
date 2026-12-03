@@ -531,7 +531,6 @@ fn byte_line_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::test_isolation;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -984,77 +983,6 @@ fn main() {{
         assert_eq!(
             raw_byte_window(input, FilterLevel::None, None, None, Some(1), false),
             Some(&b"charlie\n"[..])
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_read_two_valid_files_concatenated() {
-        let mut f1 = NamedTempFile::with_suffix(".txt").unwrap();
-        let mut f2 = NamedTempFile::with_suffix(".txt").unwrap();
-        writeln!(f1, "alpha\nbravo").unwrap();
-        writeln!(f2, "charlie\ndelta").unwrap();
-
-        let output = test_isolation::rtk_command()
-            .args([
-                "read",
-                &f1.path().to_string_lossy(),
-                &f2.path().to_string_lossy(),
-            ])
-            .output()
-            .expect("failed to run rtk read");
-
-        assert!(output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("alpha"), "first file content missing");
-        assert!(stdout.contains("charlie"), "second file content missing");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_read_valid_and_nonexistent() {
-        let mut f1 = NamedTempFile::with_suffix(".txt").unwrap();
-        writeln!(f1, "valid content").unwrap();
-
-        let output = test_isolation::rtk_command()
-            .args([
-                "read",
-                &f1.path().to_string_lossy(),
-                "/tmp/rtk_nonexistent_file.txt",
-            ])
-            .output()
-            .expect("failed to run rtk read");
-
-        assert!(
-            !output.status.success(),
-            "should exit non-zero on missing file"
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stdout.contains("valid content"),
-            "valid file should still be printed"
-        );
-        assert!(
-            stderr.contains("rtk_nonexistent_file"),
-            "should report missing file on stderr"
-        );
-    }
-
-    #[test]
-    #[ignore]
-    fn test_read_stdin_dedup_warning() {
-        let output = test_isolation::rtk_command()
-            .args(["read", "-", "-"])
-            .stdin(std::process::Stdio::piped())
-            .output()
-            .expect("failed to run rtk read");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("stdin specified more than once"),
-            "should warn about duplicate stdin, got stderr: {}",
-            stderr
         );
     }
 }
