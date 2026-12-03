@@ -352,10 +352,12 @@ fn isolated_trx_results_ignore_coarse_mtime() {
 #[test]
 fn shared_trx_results_skip_stale_reports_and_accept_current_coarse_mtime() {
     let dir = test_isolation::tempdir();
+    // Timestamp evidence needs a direct path. The macOS temp root can contain a symlink.
+    let reports = fs::canonicalize(dir.path()).expect("resolve temporary directory");
     let tick = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let started = tick + Duration::from_millis(100);
     let write_report = |name, at, count| {
-        let file = dir.path().join(name);
+        let file = reports.join(name);
         let xml = format!(
             r#"<TestRun><Times start="{at}" finish="{at}" /><ResultSummary><Counters total="{count}" executed="{count}" passed="{count}" failed="0" /></ResultSummary></TestRun>"#
         );
@@ -370,7 +372,7 @@ fn shared_trx_results_skip_stale_reports_and_accept_current_coarse_mtime() {
     let summary = || {
         merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some((dir.path(), false)),
+            Some((&reports, false)),
             None,
             &[],
             &dotnet_trx::TrxRun::after(started),
