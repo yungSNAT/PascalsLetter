@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::core::test_isolation;
+use std::fs;
+use std::time::Duration;
 
 fn owned(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
@@ -314,7 +316,7 @@ fn effective_args_for_build_and_mtp_native() {
 }
 
 #[test]
-fn stale_trx_in_results_dir_is_still_used_as_last_resort() {
+fn isolated_trx_results_ignore_coarse_mtime() {
     let dir = test_isolation::tempdir();
     let trx = dir.path().join("old.trx");
     std::fs::write(
@@ -337,14 +339,53 @@ fn stale_trx_in_results_dir_is_still_used_as_last_resort() {
 
     let summary = merge_test_summary_from_trx(
         binlog::TestSummary::default(),
-        Some(dir.path()),
+        Some((dir.path(), true)),
         None,
         &[],
-        started,
+        &dotnet_trx::TrxRun::after(started),
     );
     assert_eq!(summary.total, 4);
     assert_eq!(summary.passed, 3);
     assert_eq!(summary.failed, 1);
+}
+
+#[test]
+fn shared_trx_results_skip_stale_reports_and_accept_current_coarse_mtime() {
+    let dir = test_isolation::tempdir();
+    // Timestamp evidence needs a direct path. The macOS temp root can contain a symlink.
+    let reports = fs::canonicalize(dir.path()).expect("resolve temporary directory");
+    let tick = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let started = tick + Duration::from_millis(100);
+    let write_report = |name, at, count| {
+        let file = reports.join(name);
+        let xml = format!(
+            r#"<TestRun><Times start="{at}" finish="{at}" /><ResultSummary><Counters total="{count}" executed="{count}" passed="{count}" failed="0" /></ResultSummary></TestRun>"#
+        );
+        fs::write(&file, xml).expect("write report");
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .expect("open report")
+            .set_modified(tick)
+            .expect("simulate a coarse filesystem timestamp");
+    };
+    let summary = || {
+        merge_test_summary_from_trx(
+            binlog::TestSummary::default(),
+            Some((&reports, false)),
+            None,
+            &[],
+            &dotnet_trx::TrxRun::after(started),
+        )
+    };
+    write_report("old.trx", "2023-11-14T22:13:19.900Z", 9);
+    assert_eq!(summary().total, 0);
+    write_report("current.trx", "2023-11-14T22:13:20.200Z", 3);
+    let result = summary();
+    assert_eq!(
+        (result.total, result.passed, result.project_count),
+        (3, 3, 1)
+    );
 }
 
 #[test]

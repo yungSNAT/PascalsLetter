@@ -436,13 +436,13 @@ fn dotnet_test_solution_root_reads_reported_trx_paths_and_retains_files() {
     let fallback_trx = dir.path().join("TestResults/fallback.trx");
     let first_contents = r#"<?xml version="1.0" encoding="utf-8"?>
 <TestRun>
-  <Times start="2026-10-20T12:00:00.0000000+00:00" finish="2026-10-20T12:00:00.1000000+00:00" />
+  <Times start="TRX_RUN_TIME" finish="TRX_RUN_TIME" />
   <ResultSummary><Counters total="1" executed="1" passed="0" failed="1" /></ResultSummary>
   <Results><UnitTestResult testName="Tests.UnitTest1.FailsOnDemand" outcome="Failed"><Output><ErrorInfo><Message>asked to fail one</Message><StackTrace>at Tests.UnitTest1.FailsOnDemand()</StackTrace></ErrorInfo></Output></UnitTestResult></Results>
 </TestRun>"#;
     let second_contents = r#"<?xml version="1.0" encoding="utf-8"?>
 <TestRun>
-  <Times start="2026-10-20T12:00:00.0000000+00:00" finish="2026-10-20T12:00:00.1000000+00:00" />
+  <Times start="TRX_RUN_TIME" finish="TRX_RUN_TIME" />
   <ResultSummary><Counters total="1" executed="1" passed="0" failed="1" /></ResultSummary>
   <Results><UnitTestResult testName="Tests2.UnitTest1.FailsOnDemand" outcome="Failed"><Output><ErrorInfo><Message>asked to fail two</Message><StackTrace>at Tests2.UnitTest1.FailsOnDemand()</StackTrace></ErrorInfo></Output></UnitTestResult></Results>
 </TestRun>"#;
@@ -450,10 +450,8 @@ fn dotnet_test_solution_root_reads_reported_trx_paths_and_retains_files() {
     let path_with_stub = install_dotnet_stub(
         dir.path(),
         &format!(
-            // RTK skips a report whose mtime is older than the time it took before spawning
-            // dotnet, and a file's mtime can trail that clock by a scheduler tick on Linux. A
-            // real test run writes its reports long after; the stub waits to do the same.
-            "sleep 0.1\nmkdir -p {} {} {}\nprintf '%s' {} > {}\nprintf '%s' {} > {}\nprintf '%s' {} > {}\nprintf '%s\\n' 'Failed!' 'Total tests: 2' 'Results File: {}' 'Results File: {}' 'Results File: {}' 'Results File: {}'\nprintf '%s\\n' '[xUnit.net 00:00:00.01] Tests.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail one' '[xUnit.net 00:00:00.01] Tests2.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail two' >&2\nexit 1",
+            // Record a timestamp in the logger process, after the wrapper starts it.
+            "now=$(date -u '+%Y-%m-%dT%H:%M:%S.999999999Z')\nmkdir -p {} {} {}\nprintf '%s' {} | sed \"s/TRX_RUN_TIME/$now/g\" > {}\nprintf '%s' {} | sed \"s/TRX_RUN_TIME/$now/g\" > {}\nprintf '%s' {} > {}\nprintf '%s\\n' 'Failed!' 'Total tests: 2' 'Results File: {}' 'Results File: {}' 'Results File: {}' 'Results File: {}'\nprintf '%s\\n' '[xUnit.net 00:00:00.01] Tests.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail one' '[xUnit.net 00:00:00.01] Tests2.UnitTest1.FailsOnDemand [FAIL]' 'asked to fail two' >&2\nexit 1",
             shell_quote(
                 &first_trx
                     .parent()
@@ -548,4 +546,111 @@ fn dotnet_test_owned_results_directory_is_cleaned_up_control() {
         "RTK-owned report directory must be cleaned up: {}",
         results_dir.display()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_test_reports_only_current_results_in_a_shared_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    pin_classic_runner(dir.path());
+    let path_with_stub = install_dotnet_stub(
+        dir.path(),
+        r#"
+set -eu
+while [ "$1" != --results-directory ]; do shift; done
+touch "$2/old.trx"
+case "$2" in
+  mixed)
+    now=$(date -u '+%Y-%m-%dT%H:%M:%S.999999999Z')
+    printf '%s\n' "<TestRun><Times start=\"$now\" finish=\"$now\"/><ResultSummary><Counters total=\"3\" executed=\"3\" passed=\"3\" failed=\"0\"/></ResultSummary></TestRun>" > mixed/current.trx
+    TZ=UTC touch -t "$TRX_FILESYSTEM_TICK" mixed/current.trx
+    printf '%s\n' '<TestRun><Counters total="2" passed="2" failed="0"/></TestRun>' > mixed/untimed.trx
+    TZ=UTC touch -t "$TRX_FILESYSTEM_TICK" mixed/untimed.trx
+    printf 'Results File: %s/mixed/current.trx\n' "$PWD"
+    ;;
+  stale) ;;
+  *) exit 91 ;;
+esac
+for i in 1 2 3 4 5 6 7 8; do
+  printf '%s\n' 'Synthetic dotnet test report check with no console counters'
+done
+"#,
+    );
+    let tick = jiff::Timestamp::now().strftime("%Y%m%d%H%M.%S").to_string();
+    for (case, expected) in [
+        ("mixed", " 5 tests passed,"),
+        ("stale", "counts unavailable"),
+    ] {
+        let results = dir.path().join(case);
+        std::fs::create_dir(&results).expect("create shared results directory");
+        std::fs::write(
+            results.join("untimed-old.trx"),
+            r#"<TestRun><Counters total="8" passed="8" failed="0"/></TestRun>"#,
+        )
+        .expect("write previous untimed report");
+        let old = results.join("old.trx");
+        std::fs::write(
+            &old,
+            r#"<TestRun><Times start="2000-01-01T00:00:00Z" finish="2000-01-01T00:00:01Z"/><ResultSummary><Counters total="9" executed="9" passed="9" failed="0"/></ResultSummary></TestRun>"#,
+        )
+        .expect("write previous report");
+        std::fs::File::options()
+            .write(true)
+            .open(old)
+            .expect("open previous report")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .expect("set previous report time");
+        let output = common::rtk_command()
+            .env("PATH", &path_with_stub)
+            .env("TRX_FILESYSTEM_TICK", &tick)
+            .current_dir(dir.path())
+            .args(["dotnet", "test", "--results-directory", case])
+            .output()
+            .expect("run dotnet test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(expected),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_test_reads_current_coarse_trx_in_explicit_logger_mode() {
+    for print_path in ["yes", "no"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        pin_classic_runner(dir.path());
+        let path_with_stub = install_dotnet_stub(
+            dir.path(),
+            r#"
+set -eu
+mkdir -p TestResults
+now=$(date -u '+%Y-%m-%dT%H:%M:%S.999999999Z')
+printf '%s\n' "<TestRun><Times start=\"$now\" finish=\"$now\"/><Counters total=\"3\" passed=\"3\"/></TestRun>" > TestResults/current.trx
+TZ=UTC touch -t 200001010000 TestResults/current.trx
+printf '%s\n' '<TestRun><Times start="2000-01-01T00:00:00Z" finish="2000-01-01T00:00:01Z"/><Counters total="9" passed="9"/></TestRun>' > TestResults/stale.trx
+if [ "$REPORT_TRX_PATH" = yes ]; then
+  printf 'Results File: %s/TestResults/current.trx\n' "$PWD"
+fi
+for i in 1 2 3 4 5 6 7 8; do
+  printf '%s\n' 'Synthetic dotnet test report check with no console counters'
+done
+"#,
+        );
+        let output = common::rtk_command()
+            .env("PATH", &path_with_stub)
+            .env("REPORT_TRX_PATH", print_path)
+            .current_dir(dir.path())
+            .args(["dotnet", "test", "--logger", "trx"])
+            .output()
+            .expect("run dotnet test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(" 3 tests passed,"),
+            "report path {print_path}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
