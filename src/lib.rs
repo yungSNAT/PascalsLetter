@@ -32,7 +32,7 @@ use cmds::rust::{cargo_cmd, runner};
 use cmds::scala::sbt_cmd;
 use cmds::system::{
     ast_grep_cmd, ctest_cmd, deps, env_cmd, find_cmd, format_cmd, json_cmd, local_llm, log_cmd, ls,
-    pipe_cmd, read, search, summary, tree, wc_cmd,
+    nix_cmd, pipe_cmd, read, search, summary, tree, wc_cmd,
 };
 
 use anyhow::{Context, Result};
@@ -675,6 +675,13 @@ enum Commands {
     /// Next.js build with compact output
     Next {
         /// Next.js build arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Nix search with compact output. Every other nix command passes through.
+    Nix {
+        /// Arguments passed to nix
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1989,28 +1996,26 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         core::toml_filter::find_matching_filter(&lookup_cmd)
     };
 
+    let mut cmd = core::utils::resolved_command(&args[0]);
+    cmd.child_args(&args[1..])
+        .stdin(std::process::Stdio::inherit());
     if let Some(filter) = toml_match {
         // TOML match: capture stdout for filtering
-        let result = if filter.filter_stderr {
+        let stderr = if filter.filter_stderr {
             // Merge stderr into stdout so the filter can strip banners emitted by tools like liquibase
-            core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped()) // captured for merging
-                .output()
+            std::process::Stdio::piped()
         } else {
-            core::utils::resolved_command(&args[0])
-                .child_args(&args[1..])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::piped()) // capture
-                .stderr(std::process::Stdio::inherit()) // stderr always direct
-                .output()
+            std::process::Stdio::inherit()
         };
+        let result = cmd
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .output();
 
         match result {
             Ok(output) => {
-                let exit_code = core::utils::exit_code_from_output(&output, &raw_command);
+                let exit_code =
+                    core::utils::exit_code_from_command(&cmd, &output.status, &raw_command);
                 let stdout_raw = core::utils::decode_process_output(&output.stdout);
                 let stderr_raw = core::utils::decode_process_output(&output.stderr);
 
@@ -2073,9 +2078,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
         }
     } else {
         // No TOML match: original passthrough behaviour (Stdio::inherit, streaming)
-        let status = core::utils::resolved_command(&args[0])
-            .child_args(&args[1..])
-            .stdin(std::process::Stdio::inherit())
+        let status = cmd
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
             .status();
@@ -2089,7 +2092,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<i32> {
 
                 core::tracking::record_parse_failure_silent(&tracked_command, &error_message, true);
 
-                Ok(core::utils::exit_code_from_status(&s, &raw_command))
+                Ok(core::utils::exit_code_from_command(&cmd, &s, &raw_command))
             }
             Err(e) => {
                 core::tracking::record_parse_failure_silent(
@@ -3467,6 +3470,8 @@ fn run_cli() -> Result<i32> {
 
         Commands::Next { args } => next_cmd::run(&args, cli.verbose)?,
 
+        Commands::Nix { args } => nix_cmd::run(&args, cli.verbose)?,
+
         Commands::Ng { args } => ng_cmd::run(&args, cli.verbose)?,
 
         Commands::Lint { args } => lint_cmd::run(None, &args, cli.verbose)?,
@@ -3833,7 +3838,9 @@ fn run_cli() -> Result<i32> {
                 };
                 match launch {
                     core::shell::Launch::Ready(mut prepared) => match prepared.status() {
-                        Ok(status) => core::utils::exit_code_from_status(&status, "run"),
+                        Ok(status) => {
+                            core::utils::exit_code_from_command(&prepared, &status, "run")
+                        }
                         Err(error) => {
                             let error = anyhow::Error::new(error)
                                 .context(format!("Failed to execute {description}"));
@@ -3971,8 +3978,9 @@ fn run_cli() -> Result<i32> {
                 }
             }
 
+            let mut bypass_cmd = core::utils::resolved_command(cmd_name.as_ref());
             let mut child = ChildGuard(Some(
-                core::utils::resolved_command(cmd_name.as_ref())
+                bypass_cmd
                     .child_args(&cmd_args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -4068,7 +4076,7 @@ fn run_cli() -> Result<i32> {
                 &full_output,
             );
 
-            core::utils::exit_code_from_status(&status, &cmd_name)
+            core::utils::exit_code_from_command(&bypass_cmd, &status, &cmd_name)
         }
 
         Commands::Trust { list, yes } => {
@@ -4149,6 +4157,7 @@ fn runs_its_namesake(cmd: &Commands) -> bool {
                 | Commands::Ctest { .. }
                 | Commands::GolangciLint { .. }
                 | Commands::Docker { .. }
+                | Commands::Nix { .. }
         ),
     }
 }
@@ -4219,6 +4228,7 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Prisma { .. }
             | Commands::Tsc { .. }
             | Commands::Next { .. }
+            | Commands::Nix { .. }
             | Commands::Ng { .. }
             | Commands::Lint { .. }
             | Commands::Prettier { .. }
@@ -4293,6 +4303,8 @@ mod tests {
         assert!(namesake(&["rtk", "oc", "logs", "p", "-c", "c"]));
         assert!(!namesake(&["rtk", "kubectl", "pods"]));
         assert!(!namesake(&["rtk", "oc", "services"]));
+        assert!(namesake(&["rtk", "nix", "search", "nixpkgs", "jq"]));
+        assert!(namesake(&["rtk", "nix", "build", "nixpkgs#hello"]));
     }
 
     #[test]
@@ -4881,6 +4893,7 @@ mod tests {
             "prisma",
             "tsc",
             "next",
+            "nix",
             "ng",
             "lint",
             "prettier",
