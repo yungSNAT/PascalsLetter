@@ -346,6 +346,43 @@ fn git_diff_name_only_passes_through_raw() {
 }
 
 #[test]
+fn git_branch_creates_at_head_or_the_requested_commit() {
+    let repo = init_git_repo();
+    let dir = repo.path();
+    git_in_dir(dir, &["commit", "--allow-empty", "-m", "second"]);
+    let revision = |name: &str| {
+        let out = git(dir)
+            .args(["rev-parse", "--verify", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "missing revision {name}");
+        out.stdout
+    };
+
+    for (name, start) in [("current-copy", None), ("earlier-copy", Some("HEAD~1"))] {
+        let mut args = vec!["git", "branch", name];
+        args.extend(start);
+        let (_, stderr, code) = rtk_output_in_dir(dir, &args);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(
+            revision(&format!("refs/heads/{name}")),
+            revision(start.unwrap_or("HEAD"))
+        );
+    }
+}
+
+#[test]
+fn git_status_and_branch_report_errors_outside_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in ["status", "branch"] {
+        let (stdout, stderr, code) = rtk_output_in_dir(dir.path(), &["git", command]);
+        assert_eq!(code, Some(128), "{command}: {stderr}");
+        assert!(stdout.is_empty(), "{command}: {stdout}");
+        assert!(!stderr.trim().is_empty(), "{command}");
+    }
+}
+
+#[test]
 fn git_branch_dash_prefixed_name_after_double_dash_attempts_creation_not_a_silent_list() {
     // Regression: `rtk git branch -- -weird` must be classified as a branch-creation attempt
     // (and let real git's own ref-name validation reject it), not silently fall through to list

@@ -8315,72 +8315,6 @@ no changes added to commit (use "git add" and/or "git commit -a")
         assert_eq!(result.len(), 3);
     }
 
-    /// Regression test: `git branch <name>` must create, not list.
-    /// Before fix, positional args fell into list mode which added `-a`,
-    /// turning creation into a pattern-filtered listing (silent no-op).
-    #[test]
-    #[ignore] // Integration test: requires git
-    fn test_branch_creation_not_swallowed() {
-        let repo = test_isolation::temp_git_repo();
-        let branch = "test-rtk-create-branch-regression";
-
-        let created = test_isolation::rtk_command()
-            .args(["git", "branch", branch])
-            .current_dir(repo.path())
-            .output()
-            .expect("rtk git branch should run");
-        assert!(
-            created.status.success(),
-            "rtk git branch failed: {created:?}"
-        );
-
-        let mut list = std::process::Command::new("git");
-        test_isolation::isolate_git(&mut list);
-        let output = list
-            .args(["branch", "--list", branch])
-            .current_dir(repo.path())
-            .output()
-            .expect("git branch --list should work");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains(branch),
-            "Branch '{}' was not created. run_branch silently swallowed the creation.",
-            branch
-        );
-    }
-
-    /// Regression test: `git branch <name> <commit>` must create from commit.
-    #[test]
-    #[ignore] // Integration test: requires git
-    fn test_branch_creation_from_commit() {
-        let repo = test_isolation::temp_git_repo();
-        let branch = "test-rtk-create-from-commit";
-
-        let created = test_isolation::rtk_command()
-            .args(["git", "branch", branch, "HEAD"])
-            .current_dir(repo.path())
-            .output()
-            .expect("rtk git branch with start-point should run");
-        assert!(
-            created.status.success(),
-            "rtk git branch failed: {created:?}"
-        );
-
-        let mut list = std::process::Command::new("git");
-        test_isolation::isolate_git(&mut list);
-        let output = list
-            .args(["branch", "--list", branch])
-            .current_dir(repo.path())
-            .output()
-            .expect("git branch --list should work");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains(branch),
-            "Branch '{}' was not created from commit.",
-            branch
-        );
-    }
-
     #[test]
     fn test_commit_single_message() {
         let args = vec!["-m".to_string(), "fix: typo".to_string()];
@@ -8442,41 +8376,6 @@ no changes added to commit (use "git add" and/or "git commit -a")
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert_eq!(cmd_args, vec!["commit", "--amend", "-m", "new msg"]);
-    }
-
-    #[test]
-    #[ignore] // Requires `cargo build` first — run with `cargo test --ignored`
-    fn test_git_status_not_a_repo_exits_nonzero() {
-        // Run rtk git status in a directory that is not a git repo. A fresh temp dir, not a
-        // fixed /tmp path: two contributors (or two parallel runs) would share the latter.
-        let tmp = tempfile::tempdir().expect("tempdir");
-
-        let output = test_isolation::rtk_command()
-            .args(["git", "status"])
-            .current_dir(tmp.path())
-            .output()
-            .expect("Failed to run rtk");
-
-        // Should exit with non-zero (128 from git)
-        assert!(
-            !output.status.success(),
-            "Expected non-zero exit code for git status outside a repo, got {:?}",
-            output.status.code()
-        );
-
-        // Message should be on stderr, not stdout. Asserting on git's own wording would only
-        // hold in an English locale -- `git status` is a passthrough, so its message stays in
-        // the user's language by design (see git_cmd_c_locale).
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            !stderr.trim().is_empty(),
-            "Expected git's error on stderr, got stderr={stderr:?}, stdout={stdout:?}"
-        );
-        assert!(
-            stdout.trim().is_empty(),
-            "Expected nothing on stdout, got stdout={stdout:?}"
-        );
     }
 
     // --- truncation accuracy ---

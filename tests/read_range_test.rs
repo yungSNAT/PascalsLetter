@@ -93,6 +93,36 @@ fn ranges_default_to_the_first_line_and_number_original_lines() {
 }
 
 #[test]
+fn read_prints_valid_files_in_order_even_when_one_is_missing() {
+    let dir = common::tempdir();
+    fs::write(dir.path().join("first.txt"), b"alpha\nbravo\n").unwrap();
+    fs::write(dir.path().join("last.txt"), b"charlie\ndelta\n").unwrap();
+
+    for missing in [false, true] {
+        let mut cmd = common::rtk_command();
+        cmd.current_dir(dir.path()).args(["read", "first.txt"]);
+        if missing {
+            cmd.arg("missing.txt");
+        }
+        let output = cmd.arg("last.txt").output().unwrap();
+        assert_eq!(output.status.success(), !missing);
+        assert_eq!(output.stdout, b"alpha\nbravo\ncharlie\ndelta\n");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("missing.txt"),
+            missing
+        );
+    }
+}
+
+#[test]
+fn read_warns_and_copies_stdin_once() {
+    let output = from_stdin(b"only once\n", &["-"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"only once\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stdin specified more than once"));
+}
+
+#[test]
 fn ranges_apply_to_each_file_and_read_stdin_once() {
     let dir = common::tempdir();
     let first = dir.path().join("first.log");
