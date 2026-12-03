@@ -205,3 +205,164 @@ fn test_format_digest_truncated_and_capped_signals() {
     assert!(!trunc_digest.contains("14: warning: issue 14\n"));
     assert!(trunc_digest.contains("... +2 more diagnostic lines (use --grep)\n"));
 }
+
+#[test]
+fn test_digest_header_keeps_command_on_one_line() {
+    let long = "x".repeat(300);
+    let long_meta = meta("7777777777777777", &long, 1, false, None, 4);
+    let long_digest = String::from_utf8(format_digest(&long_meta, b"ok\n")).unwrap();
+    let first = long_digest.lines().next().unwrap();
+    assert_eq!(
+        first,
+        format!(
+            "[recall 7777777777777777 | {}… | 1 line | 4 B]",
+            "x".repeat(200)
+        )
+    );
+
+    let heredoc = "cat <<EOF\nbody\nEOF";
+    let heredoc_meta = meta("8888888888888888", heredoc, 1, false, None, 4);
+    let heredoc_digest = String::from_utf8(format_digest(&heredoc_meta, b"ok\n")).unwrap();
+    assert_eq!(
+        heredoc_digest.lines().next().unwrap(),
+        "[recall 8888888888888888 | cat <<EOF… | 1 line | 4 B]"
+    );
+    assert_eq!(heredoc_digest.lines().count(), 2);
+}
+
+fn expand_context_reference(matched: &[bool], context: usize) -> Vec<bool> {
+    let mut include = matched.to_vec();
+    if context == 0 {
+        return include;
+    }
+    let last = matched.len().saturating_sub(1);
+    for (i, &is_match) in matched.iter().enumerate() {
+        if is_match {
+            let lo = i.saturating_sub(context);
+            let hi = i.saturating_add(context).min(last);
+            include[lo..=hi].fill(true);
+        }
+    }
+    include
+}
+
+#[test]
+fn test_expand_context_matches_reference_for_every_window_shape() {
+    let shapes: [&[bool]; 7] = [
+        &[],
+        &[false, true, false, false, true, false],
+        &[true, false, false, true, false, false, false, false, true],
+        &[
+            false, false, true, true, false, false, false, false, false, true, true,
+        ],
+        &[false, false, false, false, false, false],
+        &[true, true, true],
+        &[false, false, false, true],
+    ];
+    for matched in shapes {
+        for context in [0, 1, 2, 3, 100, usize::MAX] {
+            assert_eq!(
+                expand_context(matched, context),
+                expand_context_reference(matched, context),
+                "matched {matched:?} context {context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_digest_signal_counts_plurals_not_longer_words() {
+    let body: String = (1..=20)
+        .map(|i| match i {
+            7 => "10 errors, 2 warnings\n".to_string(),
+            8 => "errorsome behaviour\n".to_string(),
+            9 => "3 failures\n".to_string(),
+            10 => "warningsx and failuresome\n".to_string(),
+            _ => format!("step {i}\n"),
+        })
+        .collect();
+    let m = meta("9999999999999999", "make", 1, false, None, body.len());
+    let digest = String::from_utf8(format_digest(&m, body.as_bytes())).unwrap();
+    assert!(
+        digest.contains("... 10 lines omitted (lines 6-15); 2 diagnostic lines:\n"),
+        "{digest}"
+    );
+    assert!(digest.contains(" 7: 10 errors, 2 warnings\n"));
+    assert!(digest.contains(" 9: 3 failures\n"));
+    assert!(!digest.contains(" 8: errorsome"));
+    assert!(!digest.contains("10: warningsx"));
+}
+
+/// Real output of Python 3.15.0 raising an `ExceptionGroup` (file path shortened): the
+/// `(2 sub-exceptions)` line is a diagnostic, as are plural panics, tracebacks and assertions.
+#[test]
+fn test_digest_signal_counts_more_plurals() {
+    let traceback = r#"  + Exception Group Traceback (most recent call last):
+  |   File "eg.py", line 4, in <module>
+  |     raise ExceptionGroup("batch", [ValueError("a"), KeyError("b")])
+  | ExceptionGroup: batch (2 sub-exceptions)
+  +-+---------------- 1 ----------------
+    | ValueError: a
+    +---------------- 2 ----------------
+    | KeyError: 'b'
+    +------------------------------------
+"#;
+    let mut body: String = (1..=5).map(|i| format!("step {i}\n")).collect();
+    body.push_str(traceback);
+    body.push_str("2 panics, 3 tracebacks, 4 assertions\n");
+    body.extend((16..=20).map(|i| format!("step {i}\n")));
+    let m = meta(
+        "9999999999999999",
+        "python eg.py",
+        1,
+        false,
+        Some(1),
+        body.len(),
+    );
+    let digest = String::from_utf8(format_digest(&m, body.as_bytes())).unwrap();
+    assert!(
+        digest.contains("... 10 lines omitted (lines 6-15); 6 diagnostic lines:\n"),
+        "{digest}"
+    );
+    assert!(digest.contains(" 9:   | ExceptionGroup: batch (2 sub-exceptions)\n"));
+    assert!(digest.contains("15: 2 panics, 3 tracebacks, 4 assertions\n"));
+}
+
+/// A command that starts with a newline still names its first line, and a 201-character
+/// multi-byte command is clipped by characters, not bytes.
+#[test]
+fn test_digest_header_skips_leading_newline_and_clips_multibyte() {
+    let m = meta("7777777777777777", "\ncargo test", 1, false, None, 4);
+    let digest = String::from_utf8(format_digest(&m, b"ok\n")).unwrap();
+    assert_eq!(
+        digest.lines().next().unwrap(),
+        "[recall 7777777777777777 | cargo test | 1 line | 4 B]"
+    );
+
+    let wide = "é".repeat(201);
+    let m = meta("7777777777777777", &wide, 1, false, None, 4);
+    let digest = String::from_utf8(format_digest(&m, b"ok\n")).unwrap();
+    assert_eq!(
+        digest.lines().next().unwrap(),
+        format!(
+            "[recall 7777777777777777 | {}… | 1 line | 4 B]",
+            "é".repeat(200)
+        )
+    );
+}
+
+#[test]
+fn test_digest_header_labels_original_size_when_truncated() {
+    let m = meta("aaaaaaaaaaaaaaaa", "cargo", 1, true, None, 2_000_000);
+    let digest = String::from_utf8(format_digest(&m, b"a\nb\n")).unwrap();
+    assert_eq!(
+        digest.lines().next().unwrap(),
+        "[recall aaaaaaaaaaaaaaaa | cargo | 2 lines | 2.0M B original | truncated]"
+    );
+    let whole = meta("bbbbbbbbbbbbbbbb", "cargo", 1, false, None, 4);
+    let digest = String::from_utf8(format_digest(&whole, b"a\nb\n")).unwrap();
+    assert_eq!(
+        digest.lines().next().unwrap(),
+        "[recall bbbbbbbbbbbbbbbb | cargo | 2 lines | 4 B]"
+    );
+}

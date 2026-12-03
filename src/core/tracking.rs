@@ -768,6 +768,7 @@ const SUBCOMMAND_ROUTERS: &[&str] = &[
     "mvn",
     "next",
     "ng",
+    "nix",
     "npm",
     "php",
     "pip",
@@ -831,6 +832,32 @@ fn command_label(rtk_cmd: &str) -> String {
 /// `/home/alice/bin/make` nor `C:\Users\Jane Doe\bin\make.exe` leaves a path behind.
 fn tool_name(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
+}
+
+/// The program a command line runs, as a bare name: past leading `NAME=value`
+/// assignments and RTK's own prefix, so `rtk git status`, `FOO=1 git log` and
+/// `/usr/bin/git diff` all read `git`. Transcript commands and tracked rows
+/// group on it; a line with no program reads as empty.
+pub fn program_name(cmd: &str) -> String {
+    program_in_words(stored_words(cmd))
+}
+
+/// [`program_name`] for a command already split into words.
+pub fn program_in_words(words: Vec<String>) -> String {
+    let words: Vec<String> = words
+        .into_iter()
+        .skip_while(|word| is_assignment(word))
+        .collect();
+    words[program_index(&words)..]
+        .iter()
+        .find(|word| !is_assignment(word))
+        .map_or_else(String::new, |word| tool_name(word).to_string())
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
 }
 
 /// The words of a stored command, read back with the project lexer so the quoting
@@ -2049,6 +2076,28 @@ impl Tracker {
         Ok(top.into_iter().map(|(tool, _)| tool).collect())
     }
 
+    /// Tokens saved since `since`, by the program each row ran ([`program_name`]),
+    /// each row's input capped as `rtk gain`'s headline caps it and each command
+    /// line's net loss counted as none, as `rtk gain`'s command table counts it.
+    pub fn saved_by_program_since(&self, since: Timestamp) -> Result<HashMap<String, usize>> {
+        let ts = since.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+        // `SEEN_SAVED_SQL` reads the cap as ?3, so ?2 is bound and unused.
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT rtk_cmd, SUM({SEEN_SAVED_SQL}) FROM commands
+             WHERE timestamp >= ?1 GROUP BY rtk_cmd"
+        ))?;
+        let cap = HEADLINE_INPUT_CAP_TOKENS as i64;
+        let rows = stmt.query_map(params![ts, rusqlite::types::Null, cap], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut saved: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            let (cmd, tokens) = row?;
+            *saved.entry(program_name(&cmd)).or_default() += tokens.max(0) as usize;
+        }
+        Ok(saved)
+    }
+
     /// Get overall savings percentage (for telemetry).
     pub fn overall_savings_pct(&self) -> Result<f64> {
         let (total_input, total_saved): (i64, i64) = self.conn.query_row(
@@ -3052,6 +3101,76 @@ mod tests {
                 ],
             )
             .expect("Failed to insert weekly command fixture");
+    }
+
+    #[test]
+    fn test_program_name_reads_past_assignments_and_rtk_prefixes() {
+        for (cmd, expected) in [
+            ("git status", "git"),
+            ("rtk git status", "git"),
+            ("FOO=1 BAR=2 cargo test", "cargo"),
+            ("rtk:toml 'KEY=v' jq .", "jq"),
+            ("rtk fallback: /usr/bin/make all", "make"),
+            ("rtk proxy git log", "git"),
+            ("rtk", ""),
+            ("A=1", ""),
+            ("", ""),
+        ] {
+            assert_eq!(program_name(cmd), expected, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn test_saved_by_program_since_groups_and_caps_like_gain() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        let cap = HEADLINE_INPUT_CAP_TOKENS as i64;
+        insert_weekly_command(
+            &tracker,
+            "2026-11-20T00:00:00",
+            "/p",
+            "rtk git status",
+            100,
+            20,
+            0,
+        );
+        insert_weekly_command(
+            &tracker,
+            "2026-11-21T00:00:00",
+            "/q",
+            "rtk git log",
+            50,
+            10,
+            0,
+        );
+        // Input over the headline cap counts at the cap.
+        insert_weekly_command(
+            &tracker,
+            "2026-11-22T00:00:00",
+            "/p",
+            "rtk cargo test",
+            cap * 4,
+            100,
+            0,
+        );
+        // A command line that grew its output saves nothing rather than less.
+        insert_weekly_command(&tracker, "2026-11-22T00:00:00", "/p", "rtk ls", 10, 30, 0);
+        // Before the cutoff.
+        insert_weekly_command(
+            &tracker,
+            "2026-11-01T00:00:00",
+            "/p",
+            "rtk git diff",
+            900,
+            0,
+            0,
+        );
+
+        let since = "2026-11-10T00:00:00Z".parse::<Timestamp>().unwrap();
+        let saved = tracker.saved_by_program_since(since).expect("query");
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved["git"], 80 + 40);
+        assert_eq!(saved["cargo"], (cap - 100) as usize);
+        assert_eq!(saved["ls"], 0);
     }
 
     #[test]

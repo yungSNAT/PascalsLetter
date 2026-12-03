@@ -38,6 +38,9 @@ static RE_RSPEC_SUMMARY: LazyLock<Regex> =
 struct RspecOutput {
     examples: Vec<RspecExample>,
     summary: RspecSummary,
+    /// Notes and errors outside examples, as RSpec's text output would print them.
+    #[serde(default)]
+    messages: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -194,8 +197,10 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
 
     if s.example_count == 0 && s.errors_outside_of_examples_count > 0 {
         return format!(
-            "RSpec: {} errors outside of examples ({:.2}s)",
-            s.errors_outside_of_examples_count, s.duration
+            "RSpec: {} errors outside of examples ({:.2}s){}",
+            s.errors_outside_of_examples_count,
+            s.duration,
+            outside_error_lines(&rspec.messages)
         );
     }
 
@@ -216,7 +221,16 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     if s.pending_count > 0 {
         result.push_str(&format!(", {} pending", s.pending_count));
     }
-    result.push_str(&format!(" ({:.2}s)\n", s.duration));
+    let outside_lines = if s.errors_outside_of_examples_count > 0 {
+        result.push_str(&format!(
+            ", {} errors outside of examples",
+            s.errors_outside_of_examples_count
+        ));
+        outside_error_lines(&rspec.messages)
+    } else {
+        String::new()
+    };
+    result.push_str(&format!(" ({:.2}s){outside_lines}\n", s.duration));
 
     let failures: Vec<&RspecExample> = rspec
         .examples
@@ -270,6 +284,35 @@ fn build_rspec_summary(rspec: &RspecOutput) -> String {
     }
 
     result.trim().to_string()
+}
+
+/// For each error outside examples in `messages`, its first line (where it happened) and,
+/// when RSpec names the exception class, `Class: <first message line>` (why). One-line
+/// messages are notes such as `Run options:`, not errors.
+fn outside_error_lines(messages: &[String]) -> String {
+    let mut out = String::new();
+    let errors = messages.iter().filter_map(|m| {
+        let mut lines = m.lines().filter(|l| !l.trim().is_empty());
+        let first = lines.next()?;
+        lines.next().map(|_| (first, m))
+    });
+    for (first, message) in errors.take(MAX_RSPEC_FAILURES) {
+        out.push_str(&format!("\n   {}", truncate(first.trim(), 120)));
+        let mut lines = message.lines();
+        let is_class = |l: &&str| {
+            l.ends_with(':')
+                && l.starts_with(|c: char| c.is_ascii_uppercase())
+                && !l.contains([' ', '/'])
+        };
+        if let Some(class) = lines.by_ref().find(is_class) {
+            let why = lines.next().unwrap_or("").trim();
+            out.push_str(&format!(
+                "\n   {}",
+                truncate(&format!("{class} {why}"), 120)
+            ));
+        }
+    }
+    out
 }
 
 /// State machine text fallback parser for when JSON is unavailable.
@@ -1021,6 +1064,65 @@ rspec ./spec/models/user_spec.rb:5 # User is valid
     fn test_has_format_flag_equals() {
         let args = ["--format=json".to_string()];
         assert!(args.iter().any(|a| a.starts_with("--format=")));
+    }
+
+    #[test]
+    fn test_errors_outside_examples_are_reported_when_examples_ran() {
+        let json = r#"{"examples": [], "summary": {"duration": 0.5, "example_count": 4,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 4 passed, 0 failed, 1 errors outside of examples (0.50s)"
+        );
+    }
+
+    #[test]
+    fn test_errors_outside_examples_print_where_and_why() {
+        let json = r#"{"messages": ["Run options: include {:focus=>true}",
+            "\nAn error occurred while loading ./spec/order_spec.rb.\nFailure/Error: require \"missing\"\n\nLoadError:\n  cannot load such file -- missing\n# ./spec/order_spec.rb:1:in `<top (required)>'"],
+            "examples": [], "summary": {"duration": 0.01, "example_count": 0,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 1 errors outside of examples (0.01s)\n   \
+             An error occurred while loading ./spec/order_spec.rb.\n   \
+             LoadError: cannot load such file -- missing"
+        );
+    }
+
+    #[test]
+    fn test_errors_outside_examples_print_where_and_why_when_examples_ran() {
+        let json = r#"{"messages": ["\nAn error occurred in a `before(:suite)` hook.\nFailure/Error: raise \"boom\"\n\nRuntimeError:\n  boom\n# ./spec/spec_helper.rb:3"],
+            "examples": [], "summary": {"duration": 0.5, "example_count": 4,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 4 passed, 0 failed, 1 errors outside of examples (0.50s)\n   \
+             An error occurred in a `before(:suite)` hook.\n   \
+             RuntimeError: boom"
+        );
+    }
+
+    #[test]
+    fn test_outside_error_without_an_exception_class_keeps_its_location() {
+        let json = r#"{"messages": ["An error occurred while loading ./spec/order_spec.rb.\nFailure/Error: require 'missing'"],
+            "examples": [], "summary": {"duration": 0.01, "example_count": 0,
+            "failure_count": 0, "pending_count": 0, "errors_outside_of_examples_count": 1}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 1 errors outside of examples (0.01s)\n   An error occurred while loading ./spec/order_spec.rb."
+        );
+    }
+
+    #[test]
+    fn test_multiline_notes_are_ignored_when_only_examples_failed() {
+        let json = r#"{"messages": ["Run options:\n  include {:focus=>true}"],
+            "examples": [], "summary": {"duration": 0.5, "example_count": 1,
+            "failure_count": 1, "pending_count": 0, "errors_outside_of_examples_count": 0}}"#;
+        assert_eq!(
+            filter_rspec_output(json),
+            "RSpec: 0 passed, 1 failed (0.50s)"
+        );
     }
 }
 

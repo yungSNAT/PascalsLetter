@@ -131,39 +131,57 @@ fn detect_output_type(output: &str, command: &str) -> OutputType {
 fn summarize_tests(output: &str, result: &mut Vec<String>) {
     result.push("Test Results:".to_string());
 
-    let mut passed = 0;
+    // Pass markers without a count; shown only when no passed count was read.
+    let mut pass_markers = 0;
+    let mut passed: Option<usize> = None;
     let mut failed = 0;
     let mut skipped = 0;
     let mut failures = Vec::new();
+    // Counts from several suites are not summed (a runner may print suite and overall
+    // totals), so the largest is shown, and called a floor once 2 non-zero ones were seen.
+    let mut passed_counts = 0;
+    let mut failed_counts = 0;
 
     for line in output.lines() {
         let lower = line.to_lowercase();
         if lower.contains("passed") || lower.contains("✓") || lower.contains("ok") {
-            // Try to extract number
             if let Some(n) = extract_number(&lower, "passed") {
-                passed = n;
+                passed = passed.max(Some(n));
+                passed_counts += usize::from(n > 0);
             } else {
-                passed += 1;
+                pass_markers += 1;
             }
         }
         if lower.contains("failed") || lower.contains("[x]") || lower.contains("fail") {
-            if let Some(n) = extract_number(&lower, "failed") {
-                failed = n;
+            // A later "0 failed" (another crate, another suite) must not erase a count.
+            let count = extract_number(&lower, "failed");
+            if let Some(n) = count {
+                failed = failed.max(n);
+                failed_counts += usize::from(n > 0);
             }
-            if !line.contains("0 failed") {
+            if count != Some(0) {
                 failures.push(line.to_string());
             }
         }
         if (lower.contains("skipped") || lower.contains("ignored"))
             && let Some(n) = extract_number(&lower, "skipped").or(extract_number(&lower, "ignored"))
         {
-            skipped = n;
+            skipped = skipped.max(n);
         }
     }
 
-    result.push(format!("   [ok] {} passed", passed));
+    let floor = |counts: usize| if counts > 1 { "at least " } else { "" };
+    result.push(format!(
+        "   [ok] {}{} passed",
+        floor(passed_counts),
+        passed.unwrap_or(pass_markers)
+    ));
     if failed > 0 {
-        result.push(format!("   [FAIL] {} failed", failed));
+        result.push(format!(
+            "   [FAIL] {}{} failed",
+            floor(failed_counts),
+            failed
+        ));
     }
     if skipped > 0 {
         result.push(format!("   skip {} skipped", skipped));
@@ -174,6 +192,9 @@ fn summarize_tests(output: &str, result: &mut Vec<String>) {
         result.push("   Failures:".to_string());
         for f in failures.iter().take(5) {
             result.push(format!("   • {}", truncate(f, 70)));
+        }
+        if failures.len() > 5 {
+            result.push(format!("   ... +{} more", failures.len() - 5));
         }
     }
 }
@@ -313,16 +334,17 @@ fn summarize_generic(output: &str, result: &mut Vec<String>) {
 }
 
 /// `<count> <word>` for each word `summarize_tests` counts, compiled once rather than per line.
+/// `\b` keeps the digits ending a name such as `test_0` from reading as a count.
 static COUNT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d+)\s*(passed|failed|skipped|ignored)").unwrap());
+    LazyLock::new(|| Regex::new(r"\b([0-9]+)\s*(passed|failed|skipped|ignored)").unwrap());
 
 /// The count before the first `after` in `text`; `after` is one of `COUNT_RE`'s words.
+/// A count too large for `usize` saturates rather than vanishing.
 fn extract_number(text: &str, after: &str) -> Option<usize> {
     COUNT_RE
         .captures_iter(text)
         .find(|c| &c[2] == after)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse().ok())
+        .map(|c| c[1].parse().unwrap_or(usize::MAX))
 }
 
 #[cfg(test)]
@@ -338,6 +360,41 @@ mod tests {
         assert_eq!(extract_number(line, "ignored"), None);
         assert_eq!(extract_number("2 passed", "passed"), Some(2));
         assert_eq!(extract_number("1failed 7passed", "passed"), Some(7));
+    }
+
+    #[test]
+    fn summarize_tests_saturates_a_count_too_large_for_usize() {
+        let mut result = Vec::new();
+        summarize_tests("99999999999999999999 failed", &mut result);
+        assert!(
+            result.contains(&format!("   [FAIL] {} failed", usize::MAX)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_lists_a_failed_test_whose_name_ends_in_a_digit() {
+        assert_eq!(extract_number("test_0 failed", "failed"), None);
+        let mut result = Vec::new();
+        summarize_tests("test_0 failed", &mut result);
+        assert!(
+            result.contains(&"   • test_0 failed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_keeps_a_skip_count_that_a_later_zero_follows() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: ok. 3 passed; 0 failed; 2 ignored\n\
+             test result: ok. 5 passed; 0 failed; 0 ignored",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   skip 2 skipped".to_string()),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -357,6 +414,93 @@ mod tests {
         );
         assert!(
             result.contains(&"   skip 3 skipped".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_keeps_a_failure_count_that_a_later_zero_follows() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored\n\
+             test result: ok. 5 passed; 0 failed; 0 ignored",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   [FAIL] 1 failed".to_string()),
+            "{result:?}"
+        );
+        // 8 passed across the 2 suites; the largest single count is a floor, not a total.
+        assert!(
+            result.contains(&"   [ok] at least 5 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_marks_counts_from_several_suites_as_a_floor() {
+        let mut result = Vec::new();
+        summarize_tests(
+            "test result: FAILED. 3 passed; 1 failed\n\
+             test result: FAILED. 1 passed; 2 failed",
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   [ok] at least 3 passed".to_string()),
+            "{result:?}"
+        );
+        assert!(
+            result.contains(&"   [FAIL] at least 2 failed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    /// `tokio` contains `ok`, so each FAILED line is also a pass marker.
+    const TOKIO_FAILURES: &str = "test tokio_a ... FAILED\n\
+                                  test tokio_b ... FAILED\n\
+                                  test result: FAILED. 1 passed; 2 failed";
+
+    #[test]
+    fn summarize_tests_prints_the_count_read_rather_than_the_marker_tally() {
+        let mut result = Vec::new();
+        summarize_tests(TOKIO_FAILURES, &mut result);
+        assert!(
+            result.contains(&"   [ok] 1 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_floor_never_exceeds_the_largest_count_read() {
+        let mut result = Vec::new();
+        summarize_tests(
+            &format!("{TOKIO_FAILURES}\ntest result: ok. 1 passed; 0 failed"),
+            &mut result,
+        );
+        assert!(
+            result.contains(&"   [ok] at least 1 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_lists_a_line_with_ten_failures() {
+        let mut result = Vec::new();
+        summarize_tests("Tests: 10 failed, 2 passed", &mut result);
+        assert!(
+            result.contains(&"   • Tests: 10 failed, 2 passed".to_string()),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_tests_says_how_many_failures_it_leaves_out() {
+        let mut result = Vec::new();
+        let output: Vec<String> = (1..=7).map(|i| format!("FAIL case {i}")).collect();
+        summarize_tests(&output.join("\n"), &mut result);
+        assert_eq!(
+            result.last().map(String::as_str),
+            Some("   ... +2 more"),
             "{result:?}"
         );
     }

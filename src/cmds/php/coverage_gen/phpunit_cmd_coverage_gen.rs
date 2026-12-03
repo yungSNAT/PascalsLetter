@@ -10,9 +10,7 @@ fn failure_block_is_flushed_at_footer_or_end_of_output() {
         filter_phpunit_output(&format!("{block}\nFAILURES!\n{counts}\n")),
         format!("PHPUnit: 3 tests, 5 assertions, 1 failures{detail}")
     );
-    // Without a footer the counts line reads "0 failures" beside the failure
-    // it lists, and a footer without a block drops the failure count; only
-    // the parts that are right today are pinned.
+    // The header for these two shapes is pinned in `phpunit_cmd.rs`'s tests.
     let unterminated = filter_phpunit_output(block);
     assert!(unterminated.ends_with(detail), "{unterminated}");
     let footer_only = filter_phpunit_output(&format!("FAILURES!\n{counts}\n"));

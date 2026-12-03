@@ -8,6 +8,7 @@ use crate::core::truncate::CAP_WARNINGS;
 use crate::core::utils::{resolved_command, strip_ansi, tool_exists, truncate};
 use anyhow::Result;
 use regex::Regex;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 const MAX_XFAIL: usize = CAP_WARNINGS;
@@ -124,9 +125,13 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
     let mut current_failure: Vec<String> = Vec::new();
     let mut xfail_lines: Vec<String> = Vec::new();
     let mut summary_line = String::new();
+    let mut titles = HashSet::new();
 
     for line in output.lines() {
         let trimmed = line.trim();
+        let section = trimmed
+            .strip_prefix("===")
+            .map(|title| title.trim_matches('=').trim());
 
         // State transitions
         if trimmed.starts_with("===") && trimmed.contains("test session starts") {
@@ -134,9 +139,7 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
             continue;
         // pytest prints setup/teardown/collection errors in an ERRORS section
         // shaped like FAILURES, so both feed the same failure blocks.
-        } else if trimmed.starts_with("===")
-            && (trimmed.contains("FAILURES") || trimmed.contains("ERRORS"))
-        {
+        } else if matches!(section, Some("FAILURES" | "ERRORS")) {
             state = ParseState::Failures;
             if !current_failure.is_empty() {
                 failures.push(current_failure.join("\n"));
@@ -150,6 +153,7 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
                 failures.push(current_failure.join("\n"));
                 current_failure.clear();
             }
+            titles = block_titles(&failures);
             continue;
         } else if PYTEST_SUMMARY_RE.is_match(trimmed) {
             summary_line = trimmed.to_string();
@@ -173,10 +177,12 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
                 }
             }
             ParseState::Failures => {
-                // Collect failure details
-                if trimmed.starts_with("===")
-                    && trimmed.trim_matches('=').trim() == "warnings summary"
-                {
+                // Collect failure details. pytest's sections after FAILURES hold no
+                // failures, though XFAILURES, PASSES and XPASSES use the same headers.
+                if matches!(
+                    section,
+                    Some("XFAILURES" | "warnings summary" | "PASSES" | "XPASSES")
+                ) {
                     if !current_failure.is_empty() {
                         failures.push(current_failure.join("\n"));
                         current_failure.clear();
@@ -196,7 +202,9 @@ pub(crate) fn filter_pytest_output(output: &str) -> String {
             ParseState::Summary => {
                 // FAILED test lines
                 if trimmed.starts_with("FAILED") || trimmed.starts_with("ERROR") {
-                    failures.push(trimmed.to_string());
+                    if !has_block_for(&titles, trimmed) {
+                        failures.push(trimmed.to_string());
+                    }
                 } else if trimmed.starts_with("XFAIL") || trimmed.starts_with("XPASS") {
                     xfail_lines.push(trimmed.to_string());
                 }
@@ -415,6 +423,42 @@ fn is_block_header(line: &str) -> bool {
         .strip_prefix(' ')
         .and_then(|rest| rest.trim_end_matches('_').strip_suffix(' '))
         .is_some_and(|title| title.chars().any(|c| c != '_' && !c.is_whitespace()))
+}
+
+/// Titles of the kept FAILURES and ERRORS blocks (`Cls.test[id]`, `ERROR at setup of test`).
+fn block_titles(failures: &[String]) -> HashSet<String> {
+    failures
+        .iter()
+        .filter_map(|failure| failure.lines().next())
+        .filter(|header| is_block_header(header))
+        .map(|header| header.trim_matches('_').trim().to_string())
+        .collect()
+}
+
+/// Whether a short-summary line (`FAILED a.py::Cls::test - msg`) names a test whose
+/// FAILURES or ERRORS block is already kept: `-ra` and `-rfE` print both.
+fn has_block_for(titles: &HashSet<String>, summary: &str) -> bool {
+    let (outcome, rest) = summary.split_once(' ').unwrap_or((summary, ""));
+    // The id may itself hold ` - `, so try each cut where pytest's ` - message` could start.
+    // Each try copies the id: 8 cuts keep a long line linear, and an id holding 8 or more
+    // ` - ` is printed beside its block, not dropped.
+    let mut nodes =
+        std::iter::once(rest).chain(rest.match_indices(" - ").take(8).map(|(at, _)| &rest[..at]));
+    nodes.any(|node| {
+        // A block header names the test as `Cls.test[id]`, without its file; the id keeps its `::`.
+        let test = node.split_once("::").map_or(node, |(_, test)| test);
+        let (path, id) = test.split_at(test.find('[').unwrap_or(test.len()));
+        let name = format!("{}{id}", path.replace("::", "."));
+        match outcome {
+            "FAILED" => titles.contains(name.as_str()),
+            _ => {
+                ["ERROR at setup of ", "ERROR at teardown of "]
+                    .iter()
+                    .any(|prefix| titles.contains(format!("{prefix}{name}").as_str()))
+                    || titles.contains(format!("ERROR collecting {node}").as_str())
+            }
+        }
+    })
 }
 
 fn frame_file(line: &str) -> Option<&str> {
@@ -1675,6 +1719,264 @@ ERROR test_e.py::test_e - RuntimeError: fixture
 
         let c = parse_summary_line("=== 1 failed, 3 passed, 2 errors in 0.05s ===");
         assert_eq!((c.passed, c.failed, c.errors), (3, 1, 2));
+    }
+
+    // `rtk pytest -ra` (or `-rfE`) keeps pytest's FAILED and ERROR summary lines,
+    // which repeat every test that already has a FAILURES or ERRORS block.
+    #[test]
+    fn test_filter_pytest_report_all_lists_each_failure_once() {
+        let output = r#"..FEF                                                                    [100%]
+==================================== ERRORS ====================================
+__________________________ ERROR at setup of test_db ___________________________
+test_ra.py:5: in db
+    raise ConnectionError("db down")
+E   ConnectionError: db down
+=================================== FAILURES ===================================
+__________________________________ test_bad ____________________________________
+test_ra.py:9: in test_bad
+    assert 1 == 2
+E   assert 1 == 2
+__________________________ TestCart.test_total[2] ______________________________
+test_ra.py:14: in test_total
+    assert 3 == 2
+E   assert 3 == 2
+=========================== short test summary info ============================
+FAILED test_ra.py::test_bad - assert 1 == 2
+FAILED test_ra.py::TestCart::test_total[2] - assert 3 == 2
+FAILED test_ra.py::test_gone - KeyError: 'k'
+ERROR test_ra.py::test_db - ConnectionError: db down
+3 failed, 2 passed, 1 error in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 3, "got: {result}");
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(result.contains("[FAIL] test_bad"), "got: {result}");
+        assert!(
+            result.contains("[FAIL] TestCart.test_total[2]"),
+            "got: {result}"
+        );
+        // A summary line with no block of its own is still the only record.
+        assert!(
+            result.contains("[FAIL] test_ra.py::test_gone"),
+            "got: {result}"
+        );
+        assert!(
+            result.contains("[ERROR] at setup of test_db"),
+            "got: {result}"
+        );
+    }
+
+    // A block for `test_a` or `test_n[1]` must not hide a summary line for `test_a_b` or `test_n[10]`.
+    #[test]
+    fn test_filter_pytest_report_all_keeps_an_id_another_id_prefixes() {
+        let output = r#"FFFF                                                                     [100%]
+=================================== FAILURES ===================================
+____________________________________ test_a ____________________________________
+t.py:2: in test_a
+E   assert 1 == 2
+__________________________________ test_n[1] ___________________________________
+t.py:6: in test_n
+E   assert 1 == 2
+=========================== short test summary info ============================
+FAILED t.py::test_a - assert 1 == 2
+FAILED t.py::test_a_b - KeyError: 'k'
+FAILED t.py::test_n[1] - assert 1 == 2
+FAILED t.py::test_n[10] - assert 10 == 2
+4 failed in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 4, "got: {result}");
+        assert!(result.contains("[FAIL] t.py::test_a_b"), "got: {result}");
+        assert!(result.contains("[FAIL] t.py::test_n[10]"), "got: {result}");
+    }
+
+    // A test that fails and then errors in teardown has a FAILURES and an ERRORS block.
+    #[test]
+    fn test_filter_pytest_report_all_teardown_error_beside_failure() {
+        let output = r#"FE                                                                       [100%]
+==================================== ERRORS ====================================
+________________________ ERROR at teardown of test_x ___________________________
+t.py:4: in db
+E   RuntimeError: close
+=================================== FAILURES ===================================
+____________________________________ test_x ____________________________________
+t.py:9: in test_x
+E   assert 1 == 2
+=========================== short test summary info ============================
+FAILED t.py::test_x - assert 1 == 2
+ERROR t.py::test_x - RuntimeError: close
+1 failed, 1 error in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 1, "got: {result}");
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(
+            result.contains("[ERROR] at teardown of test_x"),
+            "got: {result}"
+        );
+    }
+
+    // Each cut copies the id, so a line with many ` - ` would cost quadratic copying.
+    #[test]
+    fn test_has_block_for_tries_at_most_eight_cuts() {
+        let id = |cuts: usize| format!("test_c[{}]", vec!["x"; cuts + 1].join(" - "));
+        let titles: HashSet<String> = [id(7), id(8)].into_iter().collect();
+        assert!(has_block_for(
+            &titles,
+            &format!("FAILED t.py::{} - boom", id(7))
+        ));
+        assert!(!has_block_for(
+            &titles,
+            &format!("FAILED t.py::{} - boom", id(8))
+        ));
+    }
+
+    // `--tb=line -rA`: FAILURES has no `___ name ___` headers, but PASSES does. A passing
+    // test's block is not a failure, and its title must not hide a same-named FAILED line.
+    #[test]
+    fn test_filter_pytest_line_traceback_passes_block_keeps_failed_ids() {
+        let output = r#".FF                                                                      [100%]
+=================================== FAILURES ===================================
+E   assert 2 == 3
+/home/user/project/b/test_two.py:2: assert 2 == 3
+E   assert 4 == 5
+/home/user/project/b/test_two.py:5: assert 4 == 5
+==================================== PASSES ====================================
+__________________________________ test_init ___________________________________
+----------------------------- Captured stdout call -----------------------------
+ready
+=========================== short test summary info ============================
+PASSED a/test_one.py::test_init
+FAILED b/test_two.py::test_init - assert 2 == 3
+FAILED b/test_two.py::test_other - assert 4 == 5
+2 failed, 1 passed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert!(
+            result.contains("[FAIL] b/test_two.py::test_init"),
+            "got: {result}"
+        );
+        assert!(
+            result.contains("[FAIL] b/test_two.py::test_other"),
+            "got: {result}"
+        );
+        assert!(!result.contains("[FAIL] test_init"), "got: {result}");
+    }
+
+    // `--tb=line -ra` prints an XPASSES block for an xpassed test with captured output.
+    #[test]
+    fn test_filter_pytest_line_traceback_xpasses_block_keeps_failed_ids() {
+        let output = r#"XF                                                                       [100%]
+=================================== FAILURES ===================================
+E   assert 2 == 3
+/home/user/project/b/test_two.py:2: assert 2 == 3
+=================================== XPASSES ====================================
+__________________________________ test_init ___________________________________
+----------------------------- Captured stdout call -----------------------------
+ready
+=========================== short test summary info ============================
+XPASS a/test_one.py::test_init - flaky
+FAILED b/test_two.py::test_init - assert 2 == 3
+1 failed, 1 xpassed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert!(
+            result.contains("[FAIL] b/test_two.py::test_init"),
+            "got: {result}"
+        );
+        assert!(!result.contains("[FAIL] test_init"), "got: {result}");
+    }
+
+    // `--xfail-tb` prints an XFAILURES block per expected failure; none is a failure.
+    #[test]
+    fn test_filter_pytest_xfailures_block_is_not_a_failure() {
+        let output = r#"xF                                                                       [100%]
+=================================== FAILURES ===================================
+__________________________________ test_real ___________________________________
+t.py:6: in test_real
+    assert 0
+E   assert 0
+=================================== XFAILURES ==================================
+__________________________________ test_known __________________________________
+t.py:3: in test_known
+    assert 0
+E   assert 0
+=========================== short test summary info ============================
+XFAIL t.py::test_known - known bug
+FAILED t.py::test_real - assert 0
+1 failed, 1 xfailed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 1, "got: {result}");
+        assert!(result.contains("[FAIL] test_real"), "got: {result}");
+        assert!(!result.contains("[FAIL] test_known"), "got: {result}");
+    }
+
+    // A parameter id keeps its own `::` in the block header, and may hold ` - `.
+    #[test]
+    fn test_filter_pytest_summary_ids_with_separators_listed_once() {
+        let output = r#"FF                                                                       [100%]
+=================================== FAILURES ===================================
+____________________________ TestK.test_ns[a::b] _______________________________
+t.py:3: in test_ns
+    assert 0
+E   assert 0
+_____________________________ test_sub[a - b] __________________________________
+t.py:7: in test_sub
+    assert 0
+E   assert 0
+=========================== short test summary info ============================
+FAILED t.py::TestK::test_ns[a::b] - assert 0
+FAILED t.py::test_sub[a - b] - assert 0
+2 failed in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[FAIL]").count(), 2, "got: {result}");
+        assert!(
+            result.contains("[FAIL] TestK.test_ns[a::b]"),
+            "got: {result}"
+        );
+        assert!(result.contains("[FAIL] test_sub[a - b]"), "got: {result}");
+    }
+
+    #[test]
+    fn test_filter_pytest_teardown_error_listed_once() {
+        let output = r#".E                                                                       [100%]
+==================================== ERRORS ====================================
+_____________________ ERROR at teardown of test_ns[a::b] _______________________
+t.py:4: in res
+    raise RuntimeError("cleanup")
+E   RuntimeError: cleanup
+=========================== short test summary info ============================
+ERROR t.py::test_ns[a::b] - RuntimeError: cleanup
+1 passed, 1 error in 0.01s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(
+            result.contains("[ERROR] at teardown of test_ns[a::b]"),
+            "got: {result}"
+        );
+    }
+
+    #[test]
+    fn test_filter_pytest_collection_error_listed_once() {
+        let output = r#"
+==================================== ERRORS ====================================
+_________________________ ERROR collecting test_x - y.py _______________________
+ImportError while importing test module '/p/test_x - y.py'.
+E   ModuleNotFoundError: No module named 'nope'
+=========================== short test summary info ============================
+ERROR test_x - y.py - ModuleNotFoundError: No module named 'nope'
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.05s"#;
+
+        let result = filter_pytest_output(output);
+        assert_eq!(result.matches("[ERROR]").count(), 1, "got: {result}");
+        assert!(
+            result.contains("[ERROR] collecting test_x - y.py"),
+            "got: {result}"
+        );
     }
 }
 

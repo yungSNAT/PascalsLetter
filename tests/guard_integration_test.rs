@@ -376,6 +376,308 @@ fn git_branch_dash_prefixed_name_after_double_dash_attempts_creation_not_a_silen
 }
 
 #[test]
+fn git_branch_in_repo_with_no_branches_prints_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git_in_dir(dir.path(), &["init", "-q", "-b", "main"]);
+
+    let (stdout, stderr, code) = rtk_output_in_dir(dir.path(), &["git", "branch"]);
+
+    assert_eq!(code, Some(0), "stderr={stderr:?}");
+    assert_eq!(stdout, "", "git prints nothing for an unborn repo");
+}
+
+#[test]
+fn git_branch_plain_listing_leaves_out_remote_only_refs() {
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch"]);
+    let raw = git(dir.path()).arg("branch").output().expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("remote-only"),
+        "a plain listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+#[test]
+fn git_branch_verbose_listing_leaves_out_remote_only_refs() {
+    // `-v` reaches the same list path as a plain `git branch`, so the listing stays local.
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/only-upstream", "HEAD"],
+    );
+
+    let (stdout, _, code) = rtk_output_in_dir(dir.path(), &["git", "branch", "-v"]);
+    let raw = git(dir.path())
+        .args(["branch", "-v"])
+        .output()
+        .expect("spawn git");
+
+    assert_eq!(code, Some(0));
+    assert!(
+        !stdout.contains("only-upstream"),
+        "a verbose listing is local only: {stdout:?}"
+    );
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout));
+}
+
+/// `rtk git <args>` prints byte for byte what `git <args>` prints in `dir`.
+fn assert_rtk_git_prints_as_git(dir: &std::path::Path, args: &[&str]) {
+    let rtk_args: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+    let (stdout, stderr, code) = rtk_output_in_dir(dir, &rtk_args);
+    let raw = git(dir).args(args).output().expect("spawn git");
+
+    assert_eq!(code, Some(0), "{args:?}: stderr={stderr:?}");
+    assert_eq!(stdout, String::from_utf8_lossy(&raw.stdout), "{args:?}");
+}
+
+#[test]
+fn git_branch_on_an_orphan_branch_prints_no_current_line() {
+    // git marks no branch current before the orphan's first commit.
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "dev"]);
+    git_in_dir(dir.path(), &["checkout", "-q", "--orphan", "tmp"]);
+
+    assert_rtk_git_prints_as_git(dir.path(), &["branch"]);
+}
+
+#[test]
+fn git_branch_dash_l_with_a_pattern_lists_the_matching_branches() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "feat-a"]);
+
+    assert_rtk_git_prints_as_git(dir.path(), &["branch", "-l", "ma*"]);
+}
+
+/// Output whose shape the user chose (a format, a sort order, columns) and
+/// `--show-current` reach the caller exactly as git prints them: a script
+/// reading `--format` output must not get rtk's indentation.
+#[test]
+fn git_branch_user_shaped_output_prints_as_git() {
+    // One branch: the indented compact view is no more tokens than git's text.
+    let dir = init_git_repo();
+    for args in [
+        &["branch", "--format=%(refname:short)"][..],
+        &["branch", "--format=%(objectname)"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+
+    git_in_dir(dir.path(), &["branch", "zeta"]);
+    for args in [
+        &["branch", "--sort=-refname"][..],
+        &["branch", "--list", "--column=always"],
+        &["branch", "--show-current"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
+/// git takes any unambiguous prefix of a long option, so `--form`, `--so` and
+/// `--colu` shape the output just as the full names do. A separate value
+/// (`--form %(refname)`) belongs to the option, not a new branch name: before,
+/// it sent the listing down the branch-creation path, which prints `ok`.
+#[test]
+fn git_branch_abbreviated_shaping_options_print_as_git() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "zeta"]);
+    for args in [
+        &["branch", "--form=%(refname)"][..],
+        &["branch", "--form", "%(refname)"],
+        &["branch", "--so=-refname"],
+        &["branch", "--so", "-refname"],
+        &["branch", "--list", "--colu=always"],
+        // 1-character prefixes git reads as --points-at and --list.
+        &["branch", "--p", "HEAD"],
+        &["branch", "--l", "z*"],
+        &["branch", "--sh"],
+        // The exact hidden `--set-upstream` beats the longer `--set-upstream-to`;
+        // with no branch name git lists.
+        &["branch", "--set-upstream"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
+/// `--forked <branch>` (git 2.56) lists the branches whose upstream matches
+/// `<branch>`: its value is not a new branch name.
+#[test]
+fn git_branch_forked_lists_as_git() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["branch", "--track", "zeta", "main"]);
+    // git before 2.56 has no `--forked` and exits 129.
+    let forked = git(dir.path())
+        .args(["branch", "--forked", "main"])
+        .output()
+        .expect("spawn git");
+    if !forked.status.success() {
+        return;
+    }
+    for args in [
+        &["branch", "--forked", "main"][..],
+        &["branch", "--forked=main"],
+        &["branch", "--fork", "main"],
+    ] {
+        assert_rtk_git_prints_as_git(dir.path(), args);
+    }
+}
+
+/// `--delete-merged <pattern> --dry-run` (git 2.56) prints which branches would
+/// be deleted, so rtk must keep that output instead of collapsing it to `ok`.
+#[test]
+fn git_branch_delete_merged_dry_run_prints_as_git() {
+    let dir = init_git_repo();
+    for args in [
+        &["config", "remote.origin.url", "."][..],
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        &["branch", "--track", "feat", "origin/main"],
+    ] {
+        git_in_dir(dir.path(), args);
+    }
+
+    let probe = git(dir.path())
+        .args(["branch", "--delete-merged", "origin/main", "--dry-run"])
+        .output()
+        .expect("spawn git");
+    if probe.status.success() {
+        for args in [
+            &["branch", "--delete-merged", "origin/main", "--dry-run"][..],
+            &["branch", "--dry-run", "--delete-merged=origin/main"],
+            &["branch", "--delete-merged", "origin/no*", "--dry-run"],
+        ] {
+            assert_rtk_git_prints_as_git(dir.path(), args);
+        }
+        let (stdout, stderr, code) = rtk_output_in_dir(
+            dir.path(),
+            &[
+                "git",
+                "branch",
+                "--delete-merged",
+                "origin/main",
+                "--dry-run",
+                "--no-dry-run",
+            ],
+        );
+        assert_eq!((stdout.as_str(), code), ("ok\n", Some(0)), "{stderr}");
+        let check = git(dir.path())
+            .args(["branch", "--list", "feat"])
+            .output()
+            .expect("spawn git");
+        assert!(String::from_utf8_lossy(&check.stdout).trim().is_empty());
+    }
+
+    // Cover dry-run and delete-merged paths on CI runners with git < 2.56.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub_dir = tempfile::tempdir().expect("tempdir");
+        let stub = stub_dir.path().join("git");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\ncase \"$*\" in\n*--no-dry-run*|*--delete-merged*) \
+             case \"$*\" in *origin/no*--dry-run*) ;; \
+             *--no-dry-run*) printf 'Deleted branch feat (was 0123456).\\n' ;; \
+             *--dry-run*) printf 'Would delete branch feat (was 0123456).\\n' ;; \
+             *) printf 'Deleted branch feat (was 0123456).\\n' ;; esac ;;\nesac\n",
+        )
+        .expect("write stub");
+        let mut perms = std::fs::metadata(&stub).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).expect("chmod");
+        let path = format!(
+            "{}:{}",
+            stub_dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for (args, expected) in [
+            (
+                &["branch", "--delete-merged", "origin/main", "--dry-run"][..],
+                "Would delete branch feat (was 0123456).\n",
+            ),
+            (
+                &["branch", "--delete-merged", "origin/no*", "--dry-run"],
+                "",
+            ),
+            (
+                &[
+                    "branch",
+                    "--delete-merged",
+                    "origin/main",
+                    "--dry-run",
+                    "--no-dry-run",
+                ],
+                "ok\n",
+            ),
+        ] {
+            let out = common::rtk_command()
+                .env("LC_ALL", "C")
+                .env("PATH", &path)
+                .current_dir(dir.path())
+                .arg("git")
+                .args(args)
+                .output()
+                .expect("spawn rtk");
+            assert_eq!(
+                (
+                    String::from_utf8_lossy(&out.stdout).as_ref(),
+                    out.status.code()
+                ),
+                (expected, Some(0))
+            );
+        }
+    }
+}
+
+/// Abbreviated `--set-upstream-to` and `--unset-upstream` are writes, as
+/// their full names are: rtk prints `ok`, not git's message as a listing.
+#[test]
+fn git_branch_abbreviated_upstream_options_write_and_print_ok() {
+    let dir = init_git_repo();
+    git_in_dir(dir.path(), &["checkout", "-q", "-b", "zeta"]);
+    let upstream = || {
+        let out = git(dir.path())
+            .args(["config", "branch.zeta.merge"])
+            .output()
+            .expect("spawn git");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let (stdout, stderr, code) =
+        rtk_output_in_dir(dir.path(), &["git", "branch", "--set-upstream-t", "main"]);
+    assert_eq!((stdout.as_str(), code), ("ok\n", Some(0)), "{stderr}");
+    assert_eq!(upstream(), "refs/heads/main");
+
+    let (stdout, stderr, code) = rtk_output_in_dir(dir.path(), &["git", "branch", "--un"]);
+    assert_eq!((stdout.as_str(), code), ("ok\n", Some(0)), "{stderr}");
+    assert_eq!(upstream(), "");
+}
+
+#[test]
+fn git_branch_raw_listing_kept_by_the_guard_gains_no_blank_line() {
+    // The compact view (`* main` plus a remote-only section) is longer than
+    // git's own listing here, so rtk prints git's listing as it is.
+    let dir = init_git_repo();
+    git_in_dir(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/feat", "HEAD"],
+    );
+
+    assert_rtk_git_prints_as_git(dir.path(), &["branch", "-a"]);
+}
+
+#[test]
 fn git_log_malformed_digit_run_propagates_real_git_error() {
     // "-5x" isn't a valid git log limit; real git rejects it outright ("fatal: '5x': not an
     // integer", verified against git 2.51). run_log's internal limit-parsing for this

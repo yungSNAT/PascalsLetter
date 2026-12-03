@@ -5,6 +5,7 @@ use crate::core::config::Config;
 use crate::core::retriever::RetrieverConfig;
 use crate::core::user_dirs;
 use crate::core::user_env;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,7 +113,12 @@ pub(crate) fn get_tee_dir(cfg: &RetrieverConfig) -> Option<PathBuf> {
     super::user_dirs::data().map(|d| d.join("tee"))
 }
 
-fn cleanup_old_files(dir: &Path, max_files: usize, keep: Option<&Path>) {
+/// Files this process has written. Pipe grep tees up to `tee_max_files` files in
+/// one call, and a same-second or future-dated file from another process can sort
+/// after them; rotation must not delete a file whose path a hint has handed out.
+static WRITTEN: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+fn cleanup_old_files(dir: &Path, max_files: usize, keep: &BTreeSet<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -127,7 +133,7 @@ fn cleanup_old_files(dir: &Path, max_files: usize, keep: Option<&Path>) {
     let to_remove = entries.len() - max_files;
     for entry in entries
         .iter()
-        .filter(|entry| Some(entry.path().as_path()) != keep)
+        .filter(|entry| !keep.contains(&entry.path()))
         .take(to_remove)
     {
         // nosemgrep: filesystem-deletion
@@ -152,15 +158,29 @@ fn write_tee_file(
     let slug = sanitize_slug(slug);
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     let filename = format!("{}_{}.log", epoch, slug);
-    write_named_tee_file(raw, &filename, dir, max_file_size, max_files)
+    write_tee_inner(raw, &filename, dir, max_file_size, max_files, true)
 }
 
+#[cfg(any(feature = "engine", test))]
 pub(crate) fn write_named_tee_file(
     raw: &str,
     filename: &str,
     dir: &Path,
     max_file_size: usize,
     max_files: usize,
+) -> Option<PathBuf> {
+    write_tee_inner(raw, filename, dir, max_file_size, max_files, false)
+}
+
+/// `protect_call` spares every file this process has written from rotation and
+/// refuses a new file once this process has written `max_files` in `dir`.
+fn write_tee_inner(
+    raw: &str,
+    filename: &str,
+    dir: &Path,
+    max_file_size: usize,
+    max_files: usize,
+    protect_call: bool,
 ) -> Option<PathBuf> {
     if max_files == 0 || max_file_size == 0 {
         return None;
@@ -183,6 +203,15 @@ pub(crate) fn write_named_tee_file(
     };
     create_tee_dir(dir)?;
     let filepath = dir.join(filename);
+    let mut written = protect_call.then(|| WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+    // Protect at most `max_files` files a folder, so rotation can always hold the
+    // folder to `max_files`; past that the caller prints its hint without a path.
+    if let Some(w) = &written
+        && !w.contains(&filepath)
+        && w.iter().filter(|p| p.parent() == Some(dir)).count() >= max_files
+    {
+        return None;
+    }
     let mut file = crate::core::utils::open_private(
         std::fs::OpenOptions::new()
             .write(true)
@@ -194,16 +223,73 @@ pub(crate) fn write_named_tee_file(
     use std::io::Write;
     file.write_all(content.as_bytes()).ok()?;
     // A same-second slug or future-dated legacy filename can sort after this
-    // write. Never rotate away the output the returned hint is about to name.
-    cleanup_old_files(dir, max_files, Some(&filepath));
+    // write, and one call can write many files. Never rotate away any output
+    // this process's hints name.
+    match written.as_mut() {
+        None => cleanup_old_files(dir, max_files, &BTreeSet::from([filepath.clone()])),
+        Some(w) => {
+            w.insert(filepath.clone());
+            cleanup_old_files(dir, max_files, w);
+        }
+    }
     Some(filepath)
 }
 
+/// Convert an MSYS/Git-Bash-style home path (e.g. `/c/Users/name`) to a
+/// native Windows path (`C:\Users\name`) so it can be compared against
+/// native paths via `strip_prefix` (rtk-ai/rtk#3339).
+#[cfg(windows)]
+fn msys_home_to_native(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    match chars.next() {
+        None => Some(PathBuf::from(format!("{}:\\", drive.to_ascii_uppercase()))),
+        Some('/') => {
+            let tail: String = chars.collect();
+            Some(PathBuf::from(format!(
+                "{}:\\{}",
+                drive.to_ascii_uppercase(),
+                tail.replace('/', "\\")
+            )))
+        }
+        _ => None,
+    }
+}
+
+/// The home the hint's `~/` and `$HOME/` are expanded against: the invoking
+/// shell's `$HOME`, falling back to `user_dirs::home` when `HOME` is unset or empty.
+fn hint_home() -> Option<PathBuf> {
+    let raw = user_dirs::env_path("HOME")
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| !s.is_empty());
+    let from_env = raw.map(|raw| {
+        #[cfg(windows)]
+        {
+            msys_home_to_native(&raw).unwrap_or_else(|| PathBuf::from(raw))
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(raw)
+        }
+    });
+    from_env.or_else(user_dirs::home)
+}
+
 fn display_path(path: &Path) -> String {
-    if let Some(home) = user_dirs::home()
+    if let Some(home) = hint_home()
         && let Ok(relative) = path.strip_prefix(&home)
     {
-        return format!("~/{}", relative.display());
+        // Normalize to forward slashes so the hint never mixes `~/` with
+        // native (backslash) separators on Windows.
+        let relative = relative
+            .display()
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        return format!("~/{}", relative);
     }
     path.display().to_string()
 }
@@ -468,6 +554,32 @@ mod tests {
     }
 
     #[test]
+    fn test_one_call_keeps_its_files_past_later_sorting_ones() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        for i in 0..20 {
+            fs::write(tmpdir.path().join(format!("9999999999_z{i}.log")), "future").unwrap();
+        }
+        let paths: Vec<_> = (0..20)
+            .map(|i| {
+                write_tee_file("x", &format!("a{i}"), tmpdir.path(), 1000, 20).expect("tee file")
+            })
+            .collect();
+        assert!(paths.iter().all(|p| p.exists()));
+        assert_eq!(fs::read_dir(tmpdir.path()).unwrap().count(), 20);
+    }
+
+    #[test]
+    fn test_successive_calls_stay_within_max_files_and_keep_hinted_files() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        fs::write(tmpdir.path().join("9999999999_z.log"), "future").unwrap();
+        let first = write_tee_file("x", "call1", tmpdir.path(), 1000, 2).expect("tee file");
+        let second = write_tee_file("x", "call2", tmpdir.path(), 1000, 2).expect("tee file");
+        assert_eq!(write_tee_file("x", "call3", tmpdir.path(), 1000, 2), None);
+        assert!(first.exists() && second.exists());
+        assert_eq!(fs::read_dir(tmpdir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn test_cleanup_old_files() {
         let tmpdir = tempfile::tempdir().unwrap();
         let dir = tmpdir.path();
@@ -475,7 +587,7 @@ mod tests {
             let filename = format!("{:010}_{}.log", 1000000 + i, "test");
             fs::write(dir.join(&filename), "content").unwrap();
         }
-        cleanup_old_files(dir, 20, None);
+        cleanup_old_files(dir, 20, &BTreeSet::new());
         let remaining: Vec<_> = fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).collect();
         assert_eq!(remaining.len(), 20);
         for i in 0..5 {
@@ -550,6 +662,61 @@ mod tests {
             display_shell_path(&path),
             "\"$HOME/Library/Application Support/rtk/tee/123_go_test.log\""
         );
+    }
+
+    #[test]
+    fn test_display_path_resolves_against_home_var() {
+        // The shell expands `~` and `$HOME` against its own HOME, so the
+        // hint must be relative to that, not to the OS profile folder.
+        let home = user_dirs::home().expect("test home").join("shell-home");
+        let path = home.join("rtk").join("tee").join("123_test.log");
+        user_env::with_path("HOME", Some(&home), || {
+            assert_eq!(display_path(&path), "~/rtk/tee/123_test.log");
+        });
+    }
+
+    #[test]
+    fn test_display_path_ignores_empty_home_var() {
+        let path = PathBuf::from("/opt/rtk/tee/123_test.log");
+        user_env::with_vars(&[("HOME", Some(""))], || {
+            assert_eq!(display_path(&path), path.display().to_string());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_msys_home_to_native_converts_drive_letter_path() {
+        assert_eq!(
+            msys_home_to_native("/c/Users/name"),
+            Some(PathBuf::from(r"C:\Users\name"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_msys_home_to_native_converts_bare_drive_root() {
+        assert_eq!(msys_home_to_native("/c"), Some(PathBuf::from(r"C:\")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_msys_home_to_native_rejects_non_msys_paths() {
+        assert_eq!(msys_home_to_native("C:/SPB_Data/Users/name"), None);
+        assert_eq!(msys_home_to_native("/home/name"), None);
+        assert_eq!(msys_home_to_native("/1/Users/name"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_display_path_accepts_msys_home_var() {
+        let path = PathBuf::from(r"C:\Users\name\AppData\Local\rtk\tee\123_test.log");
+        user_env::with_vars(&[("HOME", Some("/c/Users/name"))], || {
+            assert_eq!(display_path(&path), "~/AppData/Local/rtk/tee/123_test.log");
+            assert_eq!(
+                display_shell_path(&path),
+                "~/AppData/Local/rtk/tee/123_test.log"
+            );
+        });
     }
 }
 

@@ -38,7 +38,11 @@ fn test_summary_counts_results_and_limits_failure_details() {
         .iter()
         .position(|line| *line == "   Failures:")
         .expect("a failures section");
-    assert!(lines[failures + 1..].len() <= 5, "{summary}");
+    let entries = lines[failures + 1..]
+        .iter()
+        .filter(|line| line.starts_with("   •"));
+    assert!(entries.count() <= 5, "{summary}");
+    assert_eq!(lines.last(), Some(&"   ... +1 more"), "{summary}");
     for shown in ["[x] first failure", "FAIL second case", "[x] third failure"] {
         assert!(
             lines.contains(&format!("   • {shown}").as_str()),
@@ -54,9 +58,10 @@ fn extract_number_matches_the_requested_label_and_rejects_invalid_input() {
     assert_eq!(extract_number("3 passed; 12failed", "failed"), Some(12));
     assert_eq!(extract_number("3 passed", "failed"), None);
     assert_eq!(extract_number("3 passed", "["), None);
+    assert_eq!(extract_number("١ failed", "failed"), None);
     assert_eq!(
         extract_number(&format!("{}0 passed", usize::MAX), "passed"),
-        None
+        Some(usize::MAX)
     );
 }
 

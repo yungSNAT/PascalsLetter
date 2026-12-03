@@ -403,3 +403,57 @@ fn claude_hook_audit_log_records_a_rewrite_only_when_asked() {
     assert_eq!(fields[2], "git status", "{text}");
     assert_eq!(fields[3], "rtk git status", "{text}");
 }
+
+#[test]
+fn hook_audit_reports_rewrite_rates_skip_reasons_and_top_commands() {
+    let root = common::tempdir();
+    let log = root.path().join("hook-audit.log");
+    let mut records = std::fs::File::create(&log).unwrap();
+    for entry in [
+        "rewrite | CI=1 git status --short | rtk git status --short",
+        "skip:no_match | echo hello | -",
+        "rewrite | cargo test --lib | rtk cargo test --lib",
+        "rewrite | git status | rtk git status",
+        "skip:already_rtk | rtk git status | -",
+        "rewrite | ls | rtk ls",
+        "rewrite | cargo test | rtk cargo test",
+        "skip:no_match | echo goodbye | -",
+        "rewrite | git status --branch | rtk git status --branch",
+    ] {
+        writeln!(records, "2020-01-15T12:00:00Z | {entry}").unwrap();
+    }
+    writeln!(records, "incomplete record").unwrap();
+    drop(records);
+
+    let audit_since = |days: &str| {
+        let output = common::rtk_command_in(root.path())
+            .env("RTK_AUDIT_DIR", root.path())
+            .args(["-v", "hook-audit", "--since", days])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = format!(
+        concat!(
+            "Hook Audit (all time)\n{}\n",
+            "Total invocations: 9\n",
+            "Rewrites:          6 (66.7%)\n",
+            "Skips:             3 (33.3%)\n",
+            "  no_match:      2\n",
+            "  already_rtk:   1\n",
+            "Top commands: git status (3), cargo test (2), ls (1)\n\n",
+            "Log: {}\n",
+        ),
+        "─".repeat(30),
+        log.display()
+    );
+    assert_eq!(audit_since("0"), expected);
+    assert_eq!(audit_since("7"), "No entries in the last 7 days.\n");
+    std::fs::write(&log, "incomplete record\n").unwrap();
+    assert_eq!(audit_since("0"), "Audit log is empty.\n");
+}

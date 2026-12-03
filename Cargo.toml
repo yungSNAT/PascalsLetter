@@ -93,11 +93,13 @@ which = "8"
 # Opt-in, not on the hot startup path -- doesn't affect the <10ms budget.
 ratatui = "0.30"
 crossterm = "0.29"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+object = { version = "0.39.1", default-features = false, features = ["pe", "read_core", "std"] }
 windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_Globalization",

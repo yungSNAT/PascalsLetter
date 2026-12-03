@@ -38,19 +38,106 @@ fn pods_fixture() -> Value {
 #[test]
 fn kubectl_pods_summary_counts_phases_and_issues() {
     let out = format_kubectl_pods(&pods_fixture());
-    // The running count is printed without a label today, so the header is
-    // checked piece by piece rather than pinned.
     let header = out.lines().next().unwrap_or_default();
-    assert!(header.starts_with("5 pods: "), "unexpected header: {out}");
-    for part in ["1 pending", "2 [x]", "2 restarts"] {
-        assert!(header.contains(part), "unexpected header: {out}");
-    }
+    // The parts sum to the total: 1 + 1 + 2 + 1 = 5.
+    assert_eq!(
+        header,
+        "5 pods: 1 running, 1 pending, 2 [x], 1 succeeded, 2 restarts"
+    );
     assert!(out.contains("[warn] Issues:\n"), "{out}");
     assert!(out.contains("  ns/p2 Pending\n"), "{out}");
     assert!(out.contains("  ns/p3 Failed\n"), "{out}");
     assert!(out.contains("  ns/p4 CrashLoopBackOff\n"), "{out}");
     assert!(!out.contains("ContainerCreating"), "{out}");
     assert!(!out.contains("more"), "{out}");
+}
+
+#[test]
+fn kubectl_pods_counts_a_crash_looping_running_pod_as_an_issue() {
+    // kubectl's table shows CrashLoopBackOff for this pod, whose phase is Running.
+    let json = serde_json::json!({"items": [{
+        "metadata": {"namespace": "ns", "name": "web"},
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                {"restartCount": 7, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+            ]
+        }
+    }]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "1 pods: 1 [x], 7 restarts\n[warn] Issues:\n  ns/web CrashLoopBackOff\n"
+    );
+}
+
+#[test]
+fn kubectl_pods_counts_a_crash_looping_init_container_as_an_issue() {
+    // kubectl's table shows Init:CrashLoopBackOff for this pod, whose phase is Pending.
+    let json = serde_json::json!({"items": [{
+        "metadata": {"namespace": "ns", "name": "db"},
+        "status": {
+            "phase": "Pending",
+            "initContainerStatuses": [
+                {"restartCount": 4, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+            ],
+            "containerStatuses": [
+                {"restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}
+            ]
+        }
+    }]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "1 pods: 1 [x], 4 restarts\n[warn] Issues:\n  ns/db CrashLoopBackOff\n"
+    );
+}
+
+#[test]
+fn kubectl_pods_counts_an_oom_killed_or_non_zero_exit_as_an_issue() {
+    let pod = |name: &str, terminated: Value| {
+        serde_json::json!({
+            "metadata": {"namespace": "ns", "name": name},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"restartCount": 1, "state": {"terminated": terminated}}]
+            }
+        })
+    };
+    let json = serde_json::json!({"items": [
+        pod("oom", serde_json::json!({"exitCode": 137, "reason": "OOMKilled"})),
+        pod("killed", serde_json::json!({"exitCode": 137})),
+        pod("done", serde_json::json!({"exitCode": 0, "reason": "Completed"}))
+    ]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "3 pods: 1 running, 2 [x], 3 restarts\n[warn] Issues:\n  ns/oom OOMKilled\n  ns/killed exit 137\n"
+    );
+}
+
+#[test]
+fn kubectl_pods_counts_a_running_pod_whose_container_just_crashed_as_an_issue() {
+    // Between the crash and the back-off kubectl's table shows Error for this pod.
+    let json = serde_json::json!({"items": [{
+        "metadata": {"namespace": "ns", "name": "web"},
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                {"restartCount": 3, "state": {"terminated": {"reason": "Error", "exitCode": 1}}}
+            ]
+        }
+    }]});
+    assert_eq!(
+        format_kubectl_pods(&json),
+        "1 pods: 1 [x], 3 restarts\n[warn] Issues:\n  ns/web Error\n"
+    );
+}
+
+#[test]
+fn kubectl_pods_counts_a_pod_without_a_known_phase_as_unknown() {
+    let json = serde_json::json!({"items": [
+        {"status": {"phase": "Unknown"}},
+        {"status": {}}
+    ]});
+    assert_eq!(format_kubectl_pods(&json), "2 pods: 2 unknown\n");
 }
 
 #[test]
