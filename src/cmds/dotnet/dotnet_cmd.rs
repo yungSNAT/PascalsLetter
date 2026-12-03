@@ -169,7 +169,16 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
         eprintln!("Running: dotnet {} {}", subcommand, args.join(" "));
     }
 
-    let command_started_at = SystemTime::now();
+    let default_trx_dir = Path::new("TestResults");
+    let trx_run = (subcommand == "test").then(|| {
+        dotnet_trx::TrxRun::start(
+            trx_results_dir
+                .as_deref()
+                .filter(|_| !cleanup_trx_results_dir)
+                .into_iter()
+                .chain(std::iter::once(default_trx_dir)),
+        )
+    });
     let result =
         exec_capture(&mut cmd).with_context(|| format!("Failed to run dotnet {}", subcommand))?;
 
@@ -203,10 +212,12 @@ fn run_dotnet_with_binlog(subcommand: &str, args: &[String], verbose: u8) -> Res
             let reported_trx_paths = find_reported_trx_paths(&raw);
             let summary = merge_test_summary_from_trx(
                 merged_summary,
-                trx_results_dir.as_deref(),
-                dotnet_trx::find_recent_trx_in_testresults(),
+                trx_results_dir
+                    .as_deref()
+                    .map(|dir| (dir, cleanup_trx_results_dir)),
+                Some(default_trx_dir),
                 &reported_trx_paths,
-                command_started_at,
+                trx_run.as_ref().expect("TRX run for dotnet test"),
             );
 
             let summary = normalize_test_summary(summary, command_success);
@@ -499,30 +510,17 @@ fn cleanup_temp_dir(path: &Path) {
 
 fn merge_test_summary_from_trx(
     mut summary: binlog::TestSummary,
-    trx_results_dir: Option<&Path>,
-    fallback_trx_path: Option<PathBuf>,
+    trx_results_dir: Option<(&Path, bool)>,
+    fallback_trx_dir: Option<&Path>,
     reported_trx_paths: &[PathBuf],
-    command_started_at: SystemTime,
+    run: &dotnet_trx::TrxRun,
 ) -> binlog::TestSummary {
-    let mut trx_summary = None;
-
-    if let Some(dir) = trx_results_dir.filter(|path| path.exists()) {
-        trx_summary = dotnet_trx::parse_trx_files_in_dir_since(dir, Some(command_started_at));
-
-        if trx_summary.is_none() {
-            trx_summary = dotnet_trx::parse_trx_files_in_dir(dir);
-        }
-    }
-
-    if trx_summary.is_none() {
-        trx_summary = parse_reported_trx_files(reported_trx_paths, command_started_at);
-    }
-
-    if trx_summary.is_none()
-        && let Some(trx) = fallback_trx_path
-    {
-        trx_summary = dotnet_trx::parse_trx_file_since(&trx, command_started_at);
-    }
+    let trx_summary = trx_results_dir
+        .and_then(|(dir, isolated)| {
+            dotnet_trx::parse_trx_files_in_dir(dir, (!isolated).then_some(run))
+        })
+        .or_else(|| parse_reported_trx_files(reported_trx_paths, run))
+        .or_else(|| fallback_trx_dir.and_then(|dir| run.latest_in_dir(dir)));
 
     let Some(trx_summary) = trx_summary else {
         return summary;
@@ -571,29 +569,16 @@ fn find_reported_trx_paths(raw: &str) -> Vec<PathBuf> {
 
 fn parse_reported_trx_files(
     paths: &[PathBuf],
-    command_started_at: SystemTime,
+    run: &dotnet_trx::TrxRun,
 ) -> Option<binlog::TestSummary> {
-    let mut merged = binlog::TestSummary::default();
-    let mut parsed_any = false;
-
-    for path in paths {
-        let Some(parsed) = dotnet_trx::parse_trx_file_since(path, command_started_at) else {
-            continue;
-        };
-
-        parsed_any = true;
-        merged.passed += parsed.passed;
-        merged.failed += parsed.failed;
-        merged.skipped += parsed.skipped;
-        merged.total += parsed.total;
-        merged.project_count += parsed.project_count.max(1);
-        merged.failed_tests.extend(parsed.failed_tests);
-        if merged.duration_text.is_none() {
-            merged.duration_text = parsed.duration_text;
-        }
+    let mut merged = None;
+    for parsed in run.reported_summaries(paths) {
+        dotnet_trx::add_trx_summary(
+            merged.get_or_insert_with(binlog::TestSummary::default),
+            parsed,
+        );
     }
-
-    parsed_any.then_some(merged)
+    merged
 }
 
 fn build_effective_dotnet_args(
@@ -3171,10 +3156,10 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
-            SystemTime::now(),
+            &dotnet_trx::TrxRun::after(SystemTime::now()),
         );
 
         assert_eq!(filled.total, 3);
@@ -3191,10 +3176,10 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(&missing_primary),
-            Some(fallback.clone()),
+            Some((&missing_primary, false)),
+            Some(temp_dir.path()),
             &[],
-            UNIX_EPOCH,
+            &dotnet_trx::TrxRun::after(UNIX_EPOCH),
         );
 
         assert_eq!(filled.total, 2);
@@ -3209,10 +3194,10 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(&missing),
+            Some((&missing, false)),
             None,
             &[],
-            SystemTime::now(),
+            &dotnet_trx::TrxRun::after(SystemTime::now()),
         );
         assert_eq!(filled.total, 0);
     }
@@ -3236,10 +3221,10 @@ mod tests {
 
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
-            Some(&missing_primary),
-            Some(fallback.clone()),
+            Some((&missing_primary, false)),
+            Some(temp_dir.path()),
             &[],
-            command_started_at,
+            &dotnet_trx::TrxRun::after(command_started_at),
         );
 
         assert_eq!(filled.total, 0);
@@ -3271,9 +3256,9 @@ mod tests {
         let filled = merge_test_summary_from_trx(
             binlog::TestSummary::default(),
             None,
-            Some(fallback.clone()),
+            Some(temp_dir.path()),
             &[stale_report, missing_report],
-            command_started_at,
+            &dotnet_trx::TrxRun::after(command_started_at),
         );
 
         assert_eq!(filled.total, 2);
@@ -3292,10 +3277,27 @@ mod tests {
         fs::write(&ran, trx_with_counts(2, 1, 1)).expect("write ran trx");
 
         let summary =
-            parse_reported_trx_files(&[empty, ran], UNIX_EPOCH).expect("both reports parse");
+            parse_reported_trx_files(&[empty, ran], &dotnet_trx::TrxRun::after(UNIX_EPOCH))
+                .expect("both reports parse");
 
         assert_eq!(summary.project_count, 2);
         assert_eq!((summary.total, summary.passed, summary.failed), (2, 1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_reported_trx_files_counts_a_report_once_through_file_aliases() {
+        let directory = test_isolation::tempdir();
+        let report = directory.path().join("report.trx");
+        let alias = directory.path().join("alias.trx");
+        fs::write(&report, trx_with_counts(2, 1, 1)).expect("write report");
+        std::os::unix::fs::symlink(&report, &alias).expect("link report");
+
+        let merged =
+            parse_reported_trx_files(&[alias, report], &dotnet_trx::TrxRun::after(UNIX_EPOCH))
+                .expect("report parses");
+        assert_eq!(merged.project_count, 1);
+        assert_eq!((merged.total, merged.passed, merged.failed), (2, 1, 1));
     }
 
     #[test]
@@ -3335,10 +3337,10 @@ mod tests {
 
         let merged = merge_test_summary_from_trx(
             existing,
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
-            SystemTime::now(),
+            &dotnet_trx::TrxRun::after(SystemTime::now()),
         );
         assert_eq!(merged.total, 12);
         assert_eq!(merged.passed, 10);
@@ -3363,10 +3365,10 @@ mod tests {
 
         let merged = merge_test_summary_from_trx(
             existing,
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
-            SystemTime::now(),
+            &dotnet_trx::TrxRun::after(SystemTime::now()),
         );
         assert_eq!(merged.total, 12);
         assert_eq!(merged.passed, 10);
@@ -3393,10 +3395,10 @@ mod tests {
 
         let merged = merge_test_summary_from_trx(
             existing,
-            Some(temp_dir.path()),
+            Some((temp_dir.path(), true)),
             None,
             &[],
-            SystemTime::now(),
+            &dotnet_trx::TrxRun::after(SystemTime::now()),
         );
         assert_eq!(merged.project_count, 2);
     }

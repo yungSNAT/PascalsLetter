@@ -295,6 +295,7 @@ const RUST_HANDLED_COMMANDS: &[&str] = &[
     "prisma",
     "tsc",
     "next",
+    "nix",
     "lint",
     "prettier",
     "format",
@@ -1037,6 +1038,7 @@ mod tests {
         assert!(is_rtk_reserved_command("git"));
         assert!(is_rtk_reserved_command("cargo"));
         assert!(is_rtk_reserved_command("json"));
+        assert!(is_rtk_reserved_command("nix"));
         assert!(is_rtk_reserved_command("rewrite"));
         assert!(!is_rtk_reserved_command("jj"));
         assert!(!is_rtk_reserved_command("jq"));

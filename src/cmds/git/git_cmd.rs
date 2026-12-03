@@ -3880,21 +3880,24 @@ fn branch_takes_value(kind: TokenKind, name: &str) -> Option<ValueSpec> {
     // (its short form takes the same single upstream-ref value as --set-upstream-to) and must be
     // included alongside its long form, or `git branch -u origin/main` leaves "origin/main" as
     // an unlinked Positional token instead of -u's linked value.
+    // Exact `--delete` (`--[no-]delete`) is boolean, whereas `--delete-merged` takes `<pattern>`.
     match kind {
-        TokenKind::Long => names_long_option(
-            name,
-            &[
-                "contains",
-                "forked",
-                "format",
-                "merged",
-                "no-contains",
-                "no-merged",
-                "points-at",
-                "set-upstream-to",
-                "sort",
-            ],
-        )
+        TokenKind::Long => (name != "delete"
+            && names_long_option(
+                name,
+                &[
+                    "contains",
+                    "delete-merged",
+                    "forked",
+                    "format",
+                    "merged",
+                    "no-contains",
+                    "no-merged",
+                    "points-at",
+                    "set-upstream-to",
+                    "sort",
+                ],
+            ))
         .then(ValueSpec::value),
         TokenKind::Short => (name == "u").then(ValueSpec::value),
         _ => None,
@@ -3919,11 +3922,35 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
             t.text != "set-upstream"
                 && names_long_option(
                     t.text,
-                    &["edit-description", "set-upstream-to", "unset-upstream"],
+                    &[
+                        "delete",
+                        "delete-merged",
+                        "edit-description",
+                        "set-upstream-to",
+                        "unset-upstream",
+                    ],
                 )
         }
         _ => false,
     });
+
+    // `--dry-run` (git 2.56 `--delete-merged --dry-run`) prints which branches would
+    // be deleted; honour `--no-dry-run` last-wins as git does.
+    let has_dry_run = arg_tokenizer::before_dashdash(&tokens)
+        .iter()
+        .fold(false, |dry_run, t| match t.kind {
+            TokenKind::Long
+                if t.text.starts_with("dr") && names_long_option(t.text, &["dry-run"]) =>
+            {
+                true
+            }
+            TokenKind::Long
+                if t.text.starts_with("no-dr") && names_long_option(t.text, &["no-dry-run"]) =>
+            {
+                false
+            }
+            _ => dry_run,
+        });
 
     // Detect flags that produce specific output (not a branch list)
     let has_show_flag = tokens
@@ -3988,8 +4015,8 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         return Ok(0);
     }
 
-    // Write operation: action flags, or positional args without list flags (= branch creation)
-    if has_action_flag || (has_positional_arg && !has_list_flag) {
+    // Write operation: action flags, `--dry-run`, or positional args without list flags (= branch creation)
+    if has_action_flag || has_dry_run || (has_positional_arg && !has_list_flag) {
         let mut cmd = git_cmd(global_args);
         cmd.arg("branch");
         for arg in args {
@@ -3998,12 +4025,22 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<i3
         let result = exec_capture(&mut cmd).context("Failed to run git branch")?;
         let combined = result.combined();
 
-        let msg = if result.success() { "ok" } else { &combined };
+        let msg = if !result.success() {
+            combined.as_str()
+        } else if has_dry_run {
+            result.stdout.trim()
+        } else {
+            "ok"
+        };
 
         timer.track(&tracked, &format!("rtk {tracked}"), &combined, msg);
 
         if result.success() {
-            println!("ok");
+            if has_dry_run {
+                print!("{}", result.stdout);
+            } else {
+                println!("ok");
+            }
         } else {
             eprintln!("FAILED: git branch {}", args.join(" "));
             if !result.stderr.trim().is_empty() {
@@ -4864,6 +4901,25 @@ mod tests {
         assert!(
             tokens[1].linked.is_some(),
             "origin/main must be linked as -u's value, not a free-standing positional"
+        );
+    }
+
+    #[test]
+    fn test_branch_delete_merged_links_pattern_while_delete_stays_boolean() {
+        let args = vec!["--delete-merged".to_string(), "origin/main".to_string()];
+        let tokens = arg_tokenizer::tokenize_grammar(&args, &branch_takes_value, Dialect::Posix);
+        assert_eq!(tokens[0].value(&tokens), Some("origin/main"));
+        assert!(
+            tokens[1].linked.is_some(),
+            "pattern must be linked to --delete-merged"
+        );
+
+        let args = vec!["--delete".to_string(), "feat".to_string()];
+        let tokens = arg_tokenizer::tokenize_grammar(&args, &branch_takes_value, Dialect::Posix);
+        assert_eq!(tokens[0].value(&tokens), None);
+        assert!(
+            tokens[1].is_free_positional(),
+            "exact --delete must not consume the target branch as a flag value"
         );
     }
 

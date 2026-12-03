@@ -1966,6 +1966,7 @@ dependencies = [
  "jiff",
  "libc",
  "mimalloc",
+ "object",
  "oem_cp",
  "pulldown-cmark",
  "quick-xml",
