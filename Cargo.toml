@@ -99,7 +99,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-object = { version = "0.39.1", default-features = false, features = ["pe", "read_core", "std"] }
+object = { version = "0.41.0", default-features = false, features = ["pe", "read_core", "std"] }
 windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_Globalization",
