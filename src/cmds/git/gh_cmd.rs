@@ -265,8 +265,6 @@ fn format_pr_list(json: &Value) -> String {
     if prs.is_empty() {
         return "No Pull Requests\n".to_string();
     }
-    let mut out = String::new();
-    out.push_str("Pull Requests\n");
     let all_lines: Vec<String> = prs
         .iter()
         .map(|pr| {
@@ -284,19 +282,7 @@ fn format_pr_list(json: &Value) -> String {
             )
         })
         .collect();
-    const MAX_LIST: usize = CAP_LIST;
-    for line in all_lines.iter().take(MAX_LIST) {
-        out.push_str(&format!("{}\n", line));
-    }
-    if all_lines.len() > MAX_LIST {
-        out.push_str(&format!("  … +{} more\n", all_lines.len() - MAX_LIST));
-        let all_text = all_lines.join("\n");
-        if let Some(hint) = crate::core::tee::force_tee_tail_hint(&all_text, "gh-prs", MAX_LIST + 1)
-        {
-            out.push_str(&format!("  {}\n", hint));
-        }
-    }
-    out
+    super::format_list("Pull Requests", &all_lines, CAP_LIST, "gh-prs")
 }
 
 fn state_icon(state: &str) -> &'static str {
@@ -594,13 +580,11 @@ fn pr_status(args: &[String], _verbose: u8) -> Result<i32> {
 fn format_pr_status(json: &Value) -> String {
     let mut out = String::new();
 
-    if !json["currentBranch"].is_null() {
-        let current_branch = format_pr_status_entry(&json["currentBranch"]);
-        if !current_branch.is_empty() {
-            out.push_str("Current Branch\n");
-            out.push_str(&current_branch);
-            out.push('\n');
-        }
+    let current_branch = format_pr_status_entry(&json["currentBranch"]);
+    if !current_branch.is_empty() {
+        out.push_str("Current Branch\n");
+        out.push_str(&current_branch);
+        out.push('\n');
     }
 
     if let Some(created_by) = json["createdBy"].as_array() {
@@ -681,8 +665,6 @@ fn format_issue_list(json: &Value) -> String {
     if issues.is_empty() {
         return "No Issues\n".to_string();
     }
-    let mut out = String::new();
-    out.push_str("Issues\n");
     let all_lines: Vec<String> = issues
         .iter()
         .map(|issue| {
@@ -697,20 +679,7 @@ fn format_issue_list(json: &Value) -> String {
             format!("  {} #{} {}", icon, number, truncate(title, 60))
         })
         .collect();
-    const MAX_LIST: usize = CAP_LIST;
-    for line in all_lines.iter().take(MAX_LIST) {
-        out.push_str(&format!("{}\n", line));
-    }
-    if all_lines.len() > MAX_LIST {
-        out.push_str(&format!("  … +{} more\n", all_lines.len() - MAX_LIST));
-        let all_text = all_lines.join("\n");
-        if let Some(hint) =
-            crate::core::tee::force_tee_tail_hint(&all_text, "gh-issues", MAX_LIST + 1)
-        {
-            out.push_str(&format!("  {}\n", hint));
-        }
-    }
-    out
+    super::format_list("Issues", &all_lines, CAP_LIST, "gh-issues")
 }
 
 fn view_issue(args: &[String], _verbose: u8) -> Result<i32> {
@@ -877,14 +846,17 @@ fn format_run_view(stdout: &str, run_id: &str) -> String {
         out.push_str(&format!("Workflow Run #{}\n", run_id));
     }
     for line in stdout.lines() {
-        if line.contains("JOBS") {
+        if line.trim() == "JOBS" {
             in_jobs = true;
-        }
-        if in_jobs {
-            if line.contains('✓') || line.contains("success") {
-                continue;
+        } else if in_jobs {
+            // Annotations after the job list can also start with X.
+            if line.trim().is_empty() {
+                break;
             }
-            if line.contains("[x]") || line.contains("fail") {
+            let legacy_failure = (line.contains("[x]") || line.contains("fail"))
+                && !line.contains('✓')
+                && !line.contains("success");
+            if line.starts_with("X ") || legacy_failure {
                 out.push_str(&format!("  [FAIL] {}\n", line.trim()));
             }
         } else if line.contains("Status:") || line.contains("Conclusion:") {
@@ -1418,6 +1390,15 @@ mod tests {
     }
 
     #[test]
+    fn run_view_keeps_indented_legacy_failures_and_trusts_the_job_marker() {
+        let jobs = "  JOBS  \n  [x] build\n✓ failure cases\nX success cases\n \nX annotation\n";
+        assert_eq!(
+            format_run_view(jobs, "17"),
+            "Workflow Run #17\n  [FAIL] [x] build\n  [FAIL] X success cases\n"
+        );
+    }
+
+    #[test]
     fn test_format_run_view_with_id() {
         let output = format_run_view("", "12345");
         assert!(output.starts_with("Workflow Run #12345\n"));
@@ -1656,6 +1637,23 @@ mod tests {
         assert!(fields.contains("title"));
         assert!(fields.contains("reviewDecision"));
         assert!(fields.contains("statusCheckRollup"));
+    }
+
+    #[test]
+    fn disabled_recall_keeps_the_omitted_count_without_a_hint() {
+        let rows = Value::Array(
+            (1..=21)
+                .map(|number| serde_json::json!({"number": number}))
+                .collect(),
+        );
+        crate::core::user_env::with_vars(&[("RTK_RECALL", Some("0"))], || {
+            for shown in [format_pr_list(&rows), format_issue_list(&rows)] {
+                assert!(shown.contains("#20 "), "{shown}");
+                assert!(!shown.contains("#21 "), "{shown}");
+                assert!(shown.ends_with("  … +1 more\n"), "{shown}");
+                assert!(!shown.contains("rtk recall"), "{shown}");
+            }
+        });
     }
 
     #[test]
@@ -1955,6 +1953,18 @@ ___
         });
         let out = format_pr_view(&json);
         assert!(!out.contains("(body contained only badges/images/comments)"));
+    }
+
+    #[test]
+    fn an_issue_without_a_body_has_no_description_or_elision_notice() {
+        let issue = serde_json::json!({
+            "number": 4, "title": "Bad total", "state": "OPEN", "body": "",
+            "author": {"login": "sam"}, "url": "https://example.test/4"
+        });
+        assert_eq!(
+            format_issue_view(&issue),
+            "[open] Issue #4: Bad total\n  Author: @sam\n  Status: OPEN\n  URL: https://example.test/4\n"
+        );
     }
 
     #[test]

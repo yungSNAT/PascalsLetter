@@ -1315,7 +1315,7 @@ pub fn shell_split(input: &str) -> Vec<String> {
 /// escape decoded to UTF-8 and bash and zsh read it alike; the text of one
 /// that did not follows a single shell. A NUL stays in the text, since the
 /// shells end the word at different places.
-fn decode_ansi_c(span: &str) -> (String, bool) {
+pub(crate) fn decode_ansi_c(span: &str) -> (String, bool) {
     fn flush(out: &mut String, plain: &mut String) -> bool {
         let text = decode_backslashes(plain, true);
         out.push_str(text.as_deref().unwrap_or(plain));
