@@ -9,7 +9,8 @@ strip_lines_matching = [
   "^Acquiring state lock",
   "^Releasing state lock",
 ]
-max_lines = 80
+head_lines = 59
+tail_lines = 20
 on_empty = "tofu plan: no changes detected"
 
 [[tests.tofu-plan]]
