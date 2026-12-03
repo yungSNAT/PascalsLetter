@@ -53,6 +53,7 @@ fn run_with_stub(args: &[&str], stub_stdout: &str) -> (Vec<String>, String) {
         .args(args)
         .output()
         .expect("spawn rtk");
+    assert!(out.status.success(), "{args:?}: {out:?}");
 
     let argv = std::fs::read_to_string(&argv_file)
         .unwrap_or_else(|e| {
@@ -240,6 +241,22 @@ fn glab_repo_flag_is_injected_before_the_boundary() {
 }
 
 #[test]
+fn group_selection_precedes_the_issue_list_boundary() {
+    let argv = glab_argv(&["glab", "-g", "team", "issue", "list", "--", "label"]);
+    assert_eq!(
+        argv,
+        ["issue", "list", "-F", "json", "-g", "team", "--", "label"]
+    );
+}
+
+#[test]
+fn a_top_level_option_after_the_terminator_reaches_glab() {
+    let (argv, shown) = run_with_stub(&["glab", "--", "--version"], "version output");
+    assert_eq!(argv, ["--version"]);
+    assert_eq!(shown.trim_end(), "version output");
+}
+
+#[test]
 fn mr_actions_report_the_identifier_after_valued_flags() {
     let responses = [
         ("merge", "--message", "merge reason", "merged"),
@@ -264,6 +281,102 @@ fn mr_create_preserves_the_merge_request_url() {
 
     assert_eq!(argv, ["mr", "create", "--title", "new change"]);
     assert!(stdout.contains(url));
+}
+
+#[test]
+fn lists_forward_filters_and_recall_the_first_hidden_row() {
+    for (kind, command, heading, limit) in [
+        ("mr", "mr", "Merge Requests", 20),
+        ("issue", "issue", "Issues", 20),
+        ("pipeline", "ci", "Pipelines", 10),
+    ] {
+        let rows: Vec<_> = (1..=limit + 1)
+            .map(|n| {
+                let label = format!("row-{n}");
+                serde_json::json!({
+                    "id": n, "iid": n, "title": label, "state": "opened",
+                    "author": {"username": "sam"}, "status": "success", "ref": label
+                })
+            })
+            .collect();
+        let (argv, shown) = run_with_stub(
+            &["glab", kind, "list", "--page", "2"],
+            &serde_json::to_string(&rows).unwrap(),
+        );
+        assert_eq!(argv, [command, "list", "-F", "json", "--page", "2"]);
+        assert!(shown.starts_with(heading), "{shown}");
+        assert!(shown.contains(&format!("row-{limit}")), "{shown}");
+        assert!(shown.contains("… +1 more"), "{shown}");
+        let hidden = format!("row-{}", limit + 1);
+        assert!(!shown.contains(&hidden), "{shown}");
+        let hash = shown
+            .split_once("rtk recall ")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .unwrap_or_else(|| panic!("missing recall hint: {shown}"))
+            .0;
+        let recalled = common::rtk_command()
+            .args(["recall", hash])
+            .output()
+            .unwrap();
+        assert!(recalled.status.success(), "{recalled:?}");
+        let text = String::from_utf8(recalled.stdout).unwrap();
+        assert!(text.contains(&hidden), "{text}");
+        assert!(!text.contains(&format!("row-{limit}")), "{text}");
+    }
+}
+
+#[test]
+fn unfiltered_commands_keep_the_arguments_and_output() {
+    for args in [
+        &["mr"][..],
+        &["issue"],
+        &["ci"],
+        &["release"],
+        &["mr", "reopen", "42"],
+        &["issue", "close", "42"],
+        &["ci", "view", "42"],
+        &["release", "download", "v1"],
+        &["project", "list"],
+        &["mr", "view", "--comments"],
+        &["mr", "view", "42", "--comments"],
+        &["issue", "view", "42", "--comments"],
+        &["issue", "view", "--comments"],
+    ] {
+        let mut input = vec!["glab"];
+        input.extend_from_slice(args);
+        let (argv, shown) = run_with_stub(&input, "original output");
+        assert_eq!(argv, args, "{args:?}");
+        assert_eq!(shown.trim_end(), "original output", "{args:?}");
+    }
+}
+
+#[test]
+fn an_image_only_issue_does_not_print_an_empty_description() {
+    let shown = glab_stdout(
+        &["glab", "issue", "view", "42"],
+        r#"{"iid":42,"title":"Chart","description":"![chart](chart.png)"}"#,
+    );
+    assert!(shown.contains("Issue #42: Chart"), "{shown}");
+    assert!(!shown.contains("Description:"), "{shown}");
+}
+
+#[test]
+fn mr_diff_keeps_changed_lines() {
+    let diff =
+        "diff --git a/data.txt b/data.txt\n--- a/data.txt\n+++ b/data.txt\n@@ -1 +1 @@\n-old\n+new";
+    let (argv, shown) = run_with_stub(&["glab", "mr", "diff", "42"], diff);
+    assert_eq!(argv, ["mr", "diff", "42"]);
+    assert!(shown.contains("data.txt"), "{shown}");
+    assert!(shown.contains("+new"), "{shown}");
+}
+
+#[test]
+fn mr_create_keeps_a_reply_without_a_number() {
+    let shown = glab_stdout(
+        &["glab", "mr", "create", "--title", "change"],
+        "Submitted for review",
+    );
+    assert!(shown.contains("Submitted for review"), "{shown}");
 }
 
 #[test]

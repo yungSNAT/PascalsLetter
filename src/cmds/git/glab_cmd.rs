@@ -352,7 +352,6 @@ fn run_mr(args: &[String], verbose: u8) -> Result<i32> {
     }
 }
 
-/// Format MR list JSON into compact output (pure function, testable).
 fn format_mr_list(json: &Value) -> String {
     let mrs = match json.as_array() {
         Some(arr) => arr,
@@ -361,9 +360,6 @@ fn format_mr_list(json: &Value) -> String {
     if mrs.is_empty() {
         return "No Merge Requests\n".to_string();
     }
-
-    let mut filtered = String::new();
-    filtered.push_str("Merge Requests\n");
 
     let all_lines: Vec<String> = mrs
         .iter()
@@ -376,21 +372,7 @@ fn format_mr_list(json: &Value) -> String {
             format!("  {} !{} {} ({})", icon, iid, truncate(title, 60), author)
         })
         .collect();
-    const MAX_LIST: usize = CAP_LIST;
-    for line in all_lines.iter().take(MAX_LIST) {
-        filtered.push_str(&format!("{}\n", line));
-    }
-    if all_lines.len() > MAX_LIST {
-        filtered.push_str(&format!("  … +{} more\n", all_lines.len() - MAX_LIST));
-        let all_text = all_lines.join("\n");
-        if let Some(hint) =
-            crate::core::tee::force_tee_tail_hint(&all_text, "glab-mrs", MAX_LIST + 1)
-        {
-            filtered.push_str(&format!("  {}\n", hint));
-        }
-    }
-
-    filtered
+    super::format_list("Merge Requests", &all_lines, CAP_LIST, "glab-mrs")
 }
 
 fn mr_list(args: &[String], _verbose: u8) -> Result<i32> {
@@ -589,7 +571,6 @@ fn run_issue(args: &[String], verbose: u8) -> Result<i32> {
     }
 }
 
-/// Format issue list JSON into compact output (pure function, testable).
 fn format_issue_list(json: &Value) -> String {
     let issues = match json.as_array() {
         Some(arr) => arr,
@@ -598,9 +579,6 @@ fn format_issue_list(json: &Value) -> String {
     if issues.is_empty() {
         return "No Issues\n".to_string();
     }
-
-    let mut filtered = String::new();
-    filtered.push_str("Issues\n");
 
     let all_lines: Vec<String> = issues
         .iter()
@@ -616,21 +594,7 @@ fn format_issue_list(json: &Value) -> String {
             format!("  {} #{} {}", icon, iid, truncate(title, 60))
         })
         .collect();
-    const MAX_LIST: usize = CAP_LIST;
-    for line in all_lines.iter().take(MAX_LIST) {
-        filtered.push_str(&format!("{}\n", line));
-    }
-    if all_lines.len() > MAX_LIST {
-        filtered.push_str(&format!("  … +{} more\n", all_lines.len() - MAX_LIST));
-        let all_text = all_lines.join("\n");
-        if let Some(hint) =
-            crate::core::tee::force_tee_tail_hint(&all_text, "glab-issues", MAX_LIST + 1)
-        {
-            filtered.push_str(&format!("  {}\n", hint));
-        }
-    }
-
-    filtered
+    super::format_list("Issues", &all_lines, CAP_LIST, "glab-issues")
 }
 
 fn issue_list(args: &[String], _verbose: u8) -> Result<i32> {
@@ -721,7 +685,6 @@ fn run_ci(args: &[String], verbose: u8) -> Result<i32> {
     }
 }
 
-/// Format CI list JSON into compact output (pure function, testable).
 fn format_ci_list(json: &Value) -> String {
     let pipelines = match json.as_array() {
         Some(arr) => arr,
@@ -731,8 +694,6 @@ fn format_ci_list(json: &Value) -> String {
         return "No Pipelines\n".to_string();
     }
 
-    let mut filtered = String::new();
-    filtered.push_str("Pipelines\n");
     let all_lines: Vec<String> = pipelines
         .iter()
         .map(|pipeline| {
@@ -743,20 +704,7 @@ fn format_ci_list(json: &Value) -> String {
             format!("  {} #{} {} ({})", icon, id, status, ref_name)
         })
         .collect();
-    const MAX_CI_LIST: usize = CAP_WARNINGS;
-    for line in all_lines.iter().take(MAX_CI_LIST) {
-        filtered.push_str(&format!("{}\n", line));
-    }
-    if all_lines.len() > MAX_CI_LIST {
-        filtered.push_str(&format!("  … +{} more\n", all_lines.len() - MAX_CI_LIST));
-        let all_text = all_lines.join("\n");
-        if let Some(hint) =
-            crate::core::tee::force_tee_tail_hint(&all_text, "glab-pipelines", MAX_CI_LIST + 1)
-        {
-            filtered.push_str(&format!("  {}\n", hint));
-        }
-    }
-    filtered
+    super::format_list("Pipelines", &all_lines, CAP_WARNINGS, "glab-pipelines")
 }
 
 fn ci_list(args: &[String], _verbose: u8) -> Result<i32> {
@@ -1376,9 +1324,12 @@ mod tests {
 
     #[test]
     fn test_mr_update_keeps_an_explicit_mr_number() {
-        let args: Vec<String> = vec!["--label".into(), "bug".into(), "42".into()];
-        let (id, _) = split_identifier(&args, &mr_update_takes_value);
-        assert_eq!(id.as_deref(), Some("42"));
+        for flag in ["--label", "--unlabel"] {
+            let args = [flag.to_string(), "17".into(), "42".into()];
+            let (id, rest) = split_identifier(&args, &mr_update_takes_value);
+            assert_eq!(id.as_deref(), Some("42"));
+            assert_eq!(rest, [flag, "17"]);
+        }
     }
 
     #[test]
