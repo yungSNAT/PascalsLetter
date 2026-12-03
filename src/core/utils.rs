@@ -282,9 +282,11 @@ pub(crate) fn command_msys_signal(cmd: &Command, status: &std::process::ExitStat
         return None;
     }
     let image = ReadCache::new(std::fs::File::open(path).ok()?);
-    let imports = object::File::parse(&image).ok()?.imports().ok()?;
-    imports
-        .iter()
+    object::File::parse(&image)
+        .ok()?
+        .imports()
+        .ok()?
+        .flatten()
         .any(|import| {
             import.library().eq_ignore_ascii_case(b"msys-2.0.dll")
                 || import.library().eq_ignore_ascii_case(b"cygwin1.dll")
