@@ -232,11 +232,17 @@ fn init_records_the_terminal_telemetry_choice_and_does_not_ask_again() {
         let telemetry = &parsed["telemetry"];
         assert_eq!(telemetry["enabled"].as_bool(), Some(accepted));
         assert_eq!(telemetry["consent_given"].as_bool(), Some(accepted));
-        telemetry["consent_date"]
+        let consent_date = telemetry["consent_date"]
             .as_str()
             .expect("record the consent date")
-            .parse::<jiff::Timestamp>()
-            .expect("record an RFC 3339 timestamp");
+            .parse::<toml::value::Datetime>()
+            .expect("parse the consent timestamp");
+        assert!(
+            consent_date.date.is_some()
+                && consent_date.time.is_some()
+                && consent_date.offset.is_some(),
+            "expected a dated timestamp with an offset: {consent_date}"
+        );
 
         let again = common::tty::run(terminal_init(), if accepted { b"n\n" } else { b"y\n" });
         assert!(again.success, "{}\n{}", again.screen, again.stderr);
