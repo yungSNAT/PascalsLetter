@@ -7,7 +7,8 @@ strip_lines_matching = [
   "^ok: \\[",
   "^skipping: \\[",
 ]
-max_lines = 60
+head_lines = 39
+tail_lines = 20
 
 [[tests.ansible-playbook]]
 name = "strips ok and skipping lines, keeps changed and failures"
