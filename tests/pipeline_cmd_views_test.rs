@@ -306,6 +306,94 @@ fn show_flags_each_kind_of_rule_and_validate_names_what_is_missing() {
 }
 
 #[test]
+fn configured_tasks_show_their_usage_and_validate_generate_inputs() {
+    let worker = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let home = Home::with_pipeline(&format!(
+        r#"[pipeline]
+name = "notes"
+
+[upstream.fixture]
+provider = "google"
+model = "fixture-model"
+api_key_env = "RTK_TEST_NOTE_WORKER"
+base_url = "https://127.0.0.1:{}"
+timeout_secs = 1
+
+[task.draft-note]
+kind = "generate"
+upstream = "fixture"
+
+[task.brief-note]
+kind = "summarize"
+"#,
+        worker.local_addr().unwrap().port(),
+    ));
+    let run = |args: &[&str]| {
+        let mut cmd = home.command(args);
+        cmd.env("RTK_TEST_NOTE_WORKER", "unused-fixture-value");
+        Home::run(cmd, Stdio::null())
+    };
+    let usage = r#"rtk draft-note --spec "..." --reference <file> --target <file>"#;
+    let result = run(&["tasks", "list"]);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let listing = result.stdout;
+    let rows: Vec<_> = listing
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for expected in [
+        "task kind upstream usage".to_owned(),
+        format!("draft-note generate fixture {usage}"),
+        r#"brief-note summarize (none — inert) rtk brief-note --question "..." <paths...>"#
+            .to_owned(),
+    ] {
+        assert!(
+            rows.contains(&expected),
+            "missing {expected:?} in {listing}"
+        );
+    }
+
+    let target = home.path().join("notes.txt");
+    let reference = home.write("reference.txt", "Meeting notes\n");
+    let target_arg = target.to_str().unwrap();
+    let reference_arg = reference.to_str().unwrap();
+    for (args, error) in [
+        (
+            &["draft-note"][..],
+            "generate needs --target <file>".to_owned(),
+        ),
+        (
+            &["draft-note", "--target", target_arg],
+            "generate refuses to run without --reference <file>".to_owned(),
+        ),
+        (
+            &[
+                "draft-note",
+                "--target",
+                target_arg,
+                "--reference",
+                reference_arg,
+            ],
+            format!("generate needs --spec \"...\"\nusage: {usage}"),
+        ),
+    ] {
+        let out = run(args);
+        assert!(
+            out.code.is_some_and(|code| code != 0),
+            "{args:?}: {}",
+            out.stdout
+        );
+        assert!(out.stderr.contains(&error), "{args:?}: {}", out.stderr);
+    }
+    assert!(!target.exists());
+    assert_eq!(
+        worker.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn methods_list_names_every_method_chain_and_directive() {
     let out = Home::new().ok(&["methods", "list"]);
     for expected in [
@@ -604,6 +692,62 @@ fn bench_runs_the_matching_chain_or_says_why_nothing_matches() {
         out,
         "no rule matches (hook.after_tool.shell, format=term) in `raw` — nothing to bench\n"
     );
+}
+
+#[test]
+fn post_tool_hook_records_matching_shadow_candidate_without_rewriting_output() {
+    let home = Home::with_pipeline(
+        r#"[pipeline]
+name = "live"
+
+[[hook.after_tool.shell]]
+name = "keep-original"
+action = "passthrough"
+"#,
+    );
+    home.write(
+        "config/pipelines/shadow/trial.toml",
+        r#"[pipeline]
+name = "trial"
+
+[[hook.after_tool.shell]]
+name = "deduplicate-probe"
+when = { command_matches = "shadow-attribution-probe" }
+use = ["dedup"]
+"#,
+    );
+    home.ok(&["pipeline", "eval", "trial", "--start"]);
+
+    let repeated = "a repeated warning from a synthetic build fixture\n".repeat(40);
+    for command in ["other-probe", "shadow-attribution-probe"] {
+        let input = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {"stdout": repeated, "stderr": ""}
+        });
+        let input = home.write("posttool.json", &input.to_string());
+        let stdin = Stdio::from(std::fs::File::open(input).unwrap());
+        let output = Home::run(home.command(&["hook", "claude"]), stdin);
+        assert_eq!(output.code, Some(0), "{}", output.stderr);
+        assert!(output.stdout.is_empty(), "{}", output.stdout);
+    }
+
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join("rtk/history.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (calls, tokens_in, tokens_out): (i64, i64, i64) = db
+        .query_row(
+            "SELECT calls, tokens_in, tokens_out FROM engine_attribution
+             WHERE site = 'shadow' AND kind = 'pipeline' AND name = 'trial'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert!(tokens_in > tokens_out, "{tokens_in} in, {tokens_out} out");
 }
 
 #[test]

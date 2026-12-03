@@ -21,7 +21,7 @@ fn format_usd_displays_nonfinite_amounts_as_zero() {
 #[test]
 fn exit_code_helpers_handle_normal_signaled_and_stopped_statuses() {
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{ExitStatus, Output};
+    use std::process::ExitStatus;
 
     // A stopped wait status has neither an exit code nor a terminating signal.
     let stopped = (libc::SIGSTOP << 8) | 0x7f;
@@ -30,13 +30,12 @@ fn exit_code_helpers_handle_normal_signaled_and_stopped_statuses() {
         (libc::SIGTERM, 128 + libc::SIGTERM),
         (stopped, 1),
     ] {
-        let output = Output {
-            status: ExitStatus::from_raw(raw),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
-        assert_eq!(exit_code_from_output(&output, "fixture"), expected);
-        assert_eq!(exit_code_from_status(&output.status, "fixture"), expected);
+        let status = ExitStatus::from_raw(raw);
+        assert_eq!(
+            exit_code_from_command(&Command::new("fixture"), &status, "fixture"),
+            expected
+        );
+        assert_eq!(exit_code_from_status(&status, "fixture"), expected);
     }
 }
 

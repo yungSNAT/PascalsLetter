@@ -467,6 +467,11 @@ pub fn status_to_exit_code(status: std::process::ExitStatus) -> i32 {
     1
 }
 
+fn child_exit_code(cmd: &Command, status: std::process::ExitStatus) -> i32 {
+    super::utils::command_msys_signal(cmd, &status)
+        .map_or_else(|| status_to_exit_code(status), |sig| 128 + sig)
+}
+
 // ISSUE #897: ChildGuard RAII prevents zombie processes that caused kernel panic
 pub const RAW_CAP: usize = 10_485_760; // 10 MiB
 
@@ -488,7 +493,7 @@ pub fn run_streaming(
         cmd.stderr(Stdio::inherit());
         let status = cmd.status().context("Failed to spawn process")?;
         return Ok(StreamResult {
-            exit_code: status_to_exit_code(status),
+            exit_code: child_exit_code(cmd, status),
             raw: String::new(),
             raw_stdout: String::new(),
             raw_stderr: String::new(),
@@ -711,7 +716,7 @@ pub fn run_streaming(
     }
 
     let status = child.0.wait().context("Failed to wait for child")?;
-    let exit_code = status_to_exit_code(status);
+    let exit_code = child_exit_code(cmd, status);
     let raw = format!("{}{}", raw_stdout, raw_stderr);
 
     if let Some(mut f) = saved_filter
@@ -786,7 +791,7 @@ pub fn exec_capture_stdin_with_relay(cmd: &mut Command) -> Result<CaptureResult>
     Ok(CaptureResult {
         stdout: super::utils::decode_process_output(&output.stdout),
         stderr: super::utils::decode_process_output(&output.stderr),
-        exit_code: status_to_exit_code(output.status),
+        exit_code: child_exit_code(cmd, output.status),
     })
 }
 
@@ -814,13 +819,13 @@ fn show_usage_if_asked(cmd: &mut Command) -> Result<()> {
         .stderr(Stdio::inherit())
         .status()
         .with_context(|| format!("Failed to execute {program}"))?;
-    std::process::exit(crate::core::utils::exit_code_from_status(&status, &program));
+    std::process::exit(super::utils::exit_code_from_command(cmd, &status, &program));
 }
 
 /// Run `cmd` to completion, decode what it wrote, and report the exit code.
 ///
 /// A process killed by a signal has no exit code of its own, and returning
-/// only the synthesized `128 + signal` hides why it died. `exit_code_from_output`
+/// only the synthesized `128 + signal` hides why it died. `exit_code_from_command`
 /// announces that on stderr, so callers moving here from a hand-rolled
 /// `.output()` keep the diagnostic instead of losing it. The program name is
 /// used as the label so no call site has to pass one.
@@ -835,14 +840,14 @@ fn capture(cmd: &mut Command) -> Result<CaptureResult> {
 
 /// Run `cmd` to completion and return its raw bytes plus a signal-aware exit code.
 /// The single spot that turns an `ExitStatus` into a code via
-/// [`exit_code_from_output`](super::utils::exit_code_from_output) — so the
+/// [`exit_code_from_command`](super::utils::exit_code_from_command) — so the
 /// `process terminated by signal N` diagnostic is emitted uniformly whether the
 /// caller decodes the bytes ([`capture`]) or keeps them raw ([`exec_capture_bytes`]),
 /// instead of the raw path silently dropping it.
 fn capture_raw(cmd: &mut Command) -> Result<CaptureBytes> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let output = cmd.output().context("Failed to execute command")?;
-    let exit_code = super::utils::exit_code_from_output(&output, &program);
+    let exit_code = super::utils::exit_code_from_command(cmd, &output.status, &program);
     Ok(CaptureBytes {
         stdout: output.stdout,
         stderr: output.stderr,
@@ -999,7 +1004,7 @@ pub(crate) mod tests {
     }
 
     /// A signal-killed child keeps the `128 + signal` code that
-    /// `exit_code_from_output` reports, so callers that moved off a hand-rolled
+    /// `exit_code_from_command` reports, so callers that moved off a hand-rolled
     /// `.output()` neither lose the code nor the stderr diagnostic with it.
     #[cfg(unix)]
     #[test]

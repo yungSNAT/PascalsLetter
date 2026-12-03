@@ -459,6 +459,102 @@ mod tests {
     }
 
     #[test]
+    fn referenced_classifiers_share_a_request_and_reuse_cached_facts() {
+        use crate::core::{test_isolation, user_env};
+        use rtk_engine::block::{Event, Subject};
+        use rtk_engine::pipeline::{Scope, SourceFile, parse, resolve};
+
+        let parsed = parse(
+            r#"
+schema_version = 1
+[upstream.judge]
+provider = "judge"
+model = "judge-v1"
+api_key_env = "RTK_TEST_CLASSIFIER_CACHE_KEY"
+
+[classifier.intent]
+upstream = "judge"
+question = "choice"
+labels = { build_log = "Compiler output" }
+context = true
+input_chars = 7
+
+[classifier.quality]
+upstream = "judge"
+question = "score"
+rubric = ["noise", "actionable"]
+context = true
+input_chars = 7
+
+[[hook.after_tool.shell]]
+name = "route-build-log"
+when = { "class.intent" = "build_log", "score.quality" = 0.25 }
+use = ["term"]
+"#,
+            "classifier-cache.toml",
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let (mut resolved, diagnostics) = resolve(&[SourceFile {
+            scope: Scope::User,
+            label: "classifier-cache.toml".into(),
+            file: parsed.file.expect("classifier pipeline"),
+        }]);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let (port, server) = crate::core::http::test_server::serve_once(
+            r#"{"answers":{"intent":{"type":"choice","choice":"build_log","confidence":0.9},
+                "quality":{"type":"score","score":0.25,"confidence":0.9}},
+                "usage":{"input_tokens":7,"output_tokens":2}}"#,
+        );
+        resolved.upstreams.get_mut("judge").unwrap().0.base_url =
+            Some(format!("http://127.0.0.1:{port}/classify"));
+        let position = Position::hook(Event::AfterTool, Subject::Shell);
+        let expected = Facts::from([
+            ("class.intent".into(), Fact::Str("build_log".into())),
+            ("class.intent.confidence".into(), Fact::Num(0.9)),
+            ("score.quality".into(), Fact::Num(0.25)),
+        ]);
+        let dir = test_isolation::tempdir();
+        user_env::with_path("RTK_DB_PATH", Some(dir.path().join("history.db")), || {
+            let classify = |key| {
+                temp_env::with_var("RTK_TEST_CLASSIFIER_CACHE_KEY", key, || {
+                    let mut facts = Facts::new();
+                    insert_classifier_facts(
+                        &resolved,
+                        position,
+                        "compile failed",
+                        Some("cargo test"),
+                        &mut facts,
+                    );
+                    facts
+                })
+            };
+            assert_eq!(classify(Some("fixture-key")), expected);
+            let request = server.join().expect("one classifier request");
+            let (_, body) = request.split_once("\r\n\r\n").expect("HTTP body");
+            let body: serde_json::Value = serde_json::from_str(body).expect("JSON request");
+            assert_eq!(
+                body["state"],
+                "--- call ---\ncargo t\n--- output ---\ncompile"
+            );
+            assert_eq!(body["questions"]["intent"]["type"], "choice");
+            assert_eq!(body["questions"]["quality"]["type"], "score");
+            assert_eq!(classify(None), expected);
+
+            let rows = Tracker::new()
+                .expect("open the fixture database")
+                .attribution_site("hook", "llm-spend", 1)
+                .expect("classifier attribution");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "judge");
+            assert_eq!(
+                (rows[0].calls, rows[0].tokens_in, rows[0].tokens_out),
+                (1, 0, 9)
+            );
+        });
+    }
+
+    #[test]
     fn low_confidence_inserts_no_fact() {
         let def = intent();
         let mut facts = Facts::new();
