@@ -71,6 +71,15 @@ impl Fixture {
         out
     }
 
+    fn docker(&self, args: &[&str], script: &str) -> Output {
+        let tool = self.root.path().join("docker");
+        fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cmd = self.command();
+        cmd.env("PATH", self.root.path()).arg("docker").args(args);
+        bounded(cmd)
+    }
+
     fn recover(&self, out: &Output) -> String {
         let text = combined(out);
         let hint = text
@@ -124,6 +133,114 @@ fn no_hint(out: &Output) {
         !text.contains("full output:") && !text.contains("partial output"),
         "{text}"
     );
+}
+
+#[test]
+fn docker_ps_all_preserves_the_first_result_when_either_call_fails() {
+    let fixture = Fixture::new("sqlite", "");
+    let out = fixture.docker(
+        &["ps", "--all"],
+        r#"test "$*" = "ps -a" || exit 99
+           echo 'partial table'
+           echo 'daemon unavailable' >&2
+           exit 23"#,
+    );
+    assert_eq!(out.status.code(), Some(23), "{}", combined(&out));
+    assert_eq!(out.stdout, b"partial table\n");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("daemon unavailable"));
+
+    let out = fixture.docker(
+        &["ps", "-a"],
+        r#"case "$*" in
+             "ps -a") echo 'original table' ;;
+             "ps -a --format "*) echo 'incomplete'; : > format-attempted; exit 1 ;;
+             *) exit 99 ;;
+           esac"#,
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(fixture.root.path().join("format-attempted").is_file());
+    assert_eq!(out.stdout, b"original table\n");
+    no_hint(&out);
+}
+
+#[test]
+fn docker_ps_recovers_every_row_across_the_separate_running_and_stopped_limits() {
+    let script = r#"
+        test "$1" = ps || exit 99
+        shift
+        all=no
+        if test "$1" = -a; then all=yes; shift; fi
+        i=1
+        while test "$i" -le 21; do
+            if test "$1" = --format; then
+                if test "$all" = yes; then
+                    printf 'exited\tb%d\told%d\tExited\torg/job\t8080/tcp\n' "$i" "$i"
+                    if test "$i" = 1; then printf 'restarting\t'; else printf 'running\t'; fi
+                fi
+                printf 'a%d\tweb%d\tUp\torg/web\t0.0.0.0:80->80/tcp\n' "$i" "$i"
+            else
+                printf 'a%d    org/web    "serve"    2 hours ago    Up    0.0.0.0:80->80/tcp    web%d\n' "$i" "$i"
+                if test "$all" = yes; then
+                    printf 'b%d    org/job    "run"    2 hours ago    Exited    8080/tcp    old%d\n' "$i" "$i"
+                fi
+            fi
+            i=$((i + 1))
+        done"#;
+    for (mode, all) in [("tee", false), ("sqlite", true)] {
+        let fixture = Fixture::new(mode, "");
+        let args: &[&str] = if all { &["ps", "-a"] } else { &["ps"] };
+        let out = fixture.docker(args, script);
+        assert!(out.status.success(), "{}", combined(&out));
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert!(shown.contains("web20 (web) Up [80]"), "{shown}");
+        assert!(!shown.contains("web21"));
+        assert_eq!(shown.matches("… +1 more").count(), if all { 2 } else { 1 });
+        let mut expected = (1..=21)
+            .map(|i| format!("  a{i} web{i} (web) Up [80]\n"))
+            .collect::<String>();
+        if all {
+            assert!(shown.contains("[docker] 21 running:"));
+            assert!(shown.contains("[docker] 21 stopped/exited:"));
+            assert!(shown.contains("old20 (job) Exited\n"));
+            assert!(!shown.contains("old21"));
+            for i in 1..=21 {
+                expected.push_str(&format!("  b{i} old{i} (job) Exited\n"));
+            }
+        } else {
+            assert!(shown.contains("[docker] 21 containers:"));
+        }
+        assert_eq!(fixture.recover(&out), expected);
+    }
+}
+
+#[test]
+fn docker_images_recall_starts_after_the_last_visible_image() {
+    let fixture = Fixture::new("sqlite", "");
+    let out = fixture.docker(
+        &["images"],
+        r#"
+        test "$1" = images || exit 99
+        i=1
+        while test "$i" -le 51; do
+            if test "$2" = --format; then
+                printf 'org/app:%d\t32MB\n' "$i"
+            else
+                printf 'org/app    %d    abcdef123456    2 hours ago    32MB\n' "$i"
+            fi
+            i=$((i + 1))
+        done"#,
+    );
+    assert!(out.status.success(), "{}", combined(&out));
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("[docker] 51 images (1.6GB)"), "{shown}");
+    assert!(shown.contains("org/app:50 [32MB]"));
+    assert!(!shown.contains("org/app:51"));
+    assert!(shown.contains("+1 hidden (lines 52-52)"), "{shown}");
+    let mut cmd = fixture.command();
+    cmd.args(["recall", &hash(&out)]);
+    let recalled = bounded(cmd);
+    assert!(recalled.status.success(), "{}", combined(&recalled));
+    assert_eq!(recalled.stdout, b"  org/app:51 [32MB]\n");
 }
 
 #[test]
