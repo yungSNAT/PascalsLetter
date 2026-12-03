@@ -100,7 +100,7 @@ flowchart TD
     G --> H & J & L & R
     style G fill:#990024,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2
     style W fill:#990024,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2
-    classDef external fill:#745EB1,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2,font-size:20px,font-weight:bold
+    classDef external fill:#23297A,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2
     class A external
     classDef decision fill:#E7162F,stroke:#E5E4E2,stroke-width:2px,color:#000000
     class C,S decision
@@ -122,7 +122,7 @@ flowchart LR
     P3 -->|"match"| WIN
     P3 -->|"no match"| P4[["exec raw (passthrough)"]]
     style WIN fill:#990024,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2
-    classDef external fill:#745EB1,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2,font-size:20px,font-weight:bold
+    classDef external fill:#23297A,stroke:#E5E4E2,stroke-width:2px,color:#E5E4E2
     class CMD external
     classDef decision fill:#E7162F,stroke:#E5E4E2,stroke-width:2px,color:#000000
     class P1,P2,P3 decision
