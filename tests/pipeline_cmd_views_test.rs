@@ -215,6 +215,71 @@ fn serve(text: &'static str) -> String {
 }
 
 #[test]
+fn read_policy_routes_whole_reads_and_handles_worker_answers_for_ranges() {
+    for (reply, answered) in [
+        (
+            r#"{"choices":[{"message":{"content":"  fixture-only-summary  "}}]}"#,
+            true,
+        ),
+        (r#"{"choices":[{"message":{"content":"   "}}]}"#, false),
+    ] {
+        let worker = serve(reply);
+        let home = Home::with_pipeline(&format!(
+            r#"[pipeline]
+name = "read-policy-fixture"
+
+[upstream.fixture]
+provider = "openai"
+model = "fixture-model"
+base_url = "{worker}"
+timeout_secs = 2
+api_key_env = "RTK_TEST_READ_POLICY_WORKER"
+
+[task.log-summary]
+kind = "digest"
+upstream = "fixture"
+
+[[hook.before_tool.read]]
+name = "route-whole"
+when = {{ basename = "fixture.log", whole_file = true }}
+action = "route"
+task = "log-summary"
+message = "Route the ${{file_lines}} lines in ${{basename}} through log-summary."
+
+[[hook.before_tool.read]]
+name = "answer-range"
+when = {{ basename = "fixture.log", whole_file = false }}
+action = "route"
+task = "log-summary"
+mode = "answer"
+"#
+        ));
+        let file = home.write("fixture.log", "first fixture line\nsecond fixture line\n");
+        let file = file.to_str().expect("fixture path");
+        let whole = home.rtk(&["read", file]);
+        assert_eq!(whole.code, Some(1), "{}", whole.stderr);
+        assert_eq!(
+            whole.stdout,
+            "Route the 2 lines in fixture.log through log-summary.\n"
+        );
+
+        let range = home.rtk(&["read", file, "--from", "2", "--lines", "1"]);
+        if answered {
+            assert_eq!(range.code, Some(1), "{}", range.stderr);
+            assert_eq!(
+                range.stdout,
+                format!(
+                    "A worker model answered for {file} instead of running this call. Its answer, for your current step:\n\nfixture-only-summary\n\nFor exact lines, Read the file with offset and limit.\n"
+                )
+            );
+        } else {
+            assert_eq!(range.code, Some(0), "{}", range.stderr);
+            assert_eq!(range.stdout, "second fixture line\n");
+        }
+    }
+}
+
+#[test]
 fn show_names_the_compiled_default_a_fallback_and_a_dropped_file() {
     let home = Home::new();
     let out = home.ok(&["pipeline", "show"]);
