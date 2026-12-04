@@ -11,12 +11,16 @@ mod common;
 fn instruction_agents_preview_install_and_preserve_project_rules() {
     let original = "Keep the project's formatting rules.\n";
     let instructions = include_str!("../hooks/rtk-awareness-full.md");
-    for (agent, filename) in [("cline", ".clinerules"), ("windsurf", ".windsurfrules")] {
+    for (agent, filename, scope) in [
+        ("cline", ".clinerules", &[][..]),
+        ("windsurf", ".windsurfrules", &["--global"][..]),
+    ] {
         let project = common::tempdir();
         let run = |dir: &Path, args: &[&str]| {
             common::rtk_command_in(dir)
                 .current_dir(dir)
                 .args(["-v", "init", "--agent", agent])
+                .args(scope)
                 .args(args)
                 .stdin(Stdio::null())
                 .output()
