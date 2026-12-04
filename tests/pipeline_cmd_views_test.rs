@@ -193,7 +193,7 @@ impl Home {
 
 /// A loopback server that serves `text` to every request; its URL.
 fn serve(text: &'static str) -> String {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let url = format!(
         "http://127.0.0.1:{}/fetched.toml",
@@ -202,8 +202,26 @@ fn serve(text: &'static str) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("bound request read");
+            let mut request = BufReader::new(&mut stream);
+            let length = request
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .filter_map(|header| {
+                    let (name, value) = header.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<u64>().ok())
+                        .flatten()
+                })
+                .last()
+                .unwrap_or(0);
+            if std::io::copy(&mut request.take(length), &mut std::io::sink()).ok() != Some(length) {
+                continue;
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
@@ -212,6 +230,71 @@ fn serve(text: &'static str) -> String {
         }
     });
     url
+}
+
+#[test]
+fn read_policy_routes_whole_reads_and_handles_worker_answers_for_ranges() {
+    for (reply, answered) in [
+        (
+            r#"{"choices":[{"message":{"content":"  fixture-only-summary  "}}]}"#,
+            true,
+        ),
+        (r#"{"choices":[{"message":{"content":"   "}}]}"#, false),
+    ] {
+        let worker = serve(reply);
+        let home = Home::with_pipeline(&format!(
+            r#"[pipeline]
+name = "read-policy-fixture"
+
+[upstream.fixture]
+provider = "openai"
+model = "fixture-model"
+base_url = "{worker}"
+timeout_secs = 2
+api_key_env = "RTK_TEST_READ_POLICY_WORKER"
+
+[task.log-summary]
+kind = "digest"
+upstream = "fixture"
+
+[[hook.before_tool.read]]
+name = "route-whole"
+when = {{ basename = "fixture.log", whole_file = true }}
+action = "route"
+task = "log-summary"
+message = "Route the ${{file_lines}} lines in ${{basename}} through log-summary."
+
+[[hook.before_tool.read]]
+name = "answer-range"
+when = {{ basename = "fixture.log", whole_file = false }}
+action = "route"
+task = "log-summary"
+mode = "answer"
+"#
+        ));
+        let file = home.write("fixture.log", "first fixture line\nsecond fixture line\n");
+        let file = file.to_str().expect("fixture path");
+        let whole = home.rtk(&["read", file]);
+        assert_eq!(whole.code, Some(1), "{}", whole.stderr);
+        assert_eq!(
+            whole.stdout,
+            "Route the 2 lines in fixture.log through log-summary.\n"
+        );
+
+        let range = home.rtk(&["read", file, "--from", "2", "--lines", "1"]);
+        if answered {
+            assert_eq!(range.code, Some(1), "{}", range.stderr);
+            assert_eq!(
+                range.stdout,
+                format!(
+                    "A worker model answered for {file} instead of running this call. Its answer, for your current step:\n\nfixture-only-summary\n\nFor exact lines, Read the file with offset and limit.\n"
+                )
+            );
+        } else {
+            assert_eq!(range.code, Some(0), "{}", range.stderr);
+            assert_eq!(range.stdout, "second fixture line\n");
+        }
+    }
 }
 
 #[test]
