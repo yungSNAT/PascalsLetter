@@ -193,7 +193,7 @@ impl Home {
 
 /// A loopback server that serves `text` to every request; its URL.
 fn serve(text: &'static str) -> String {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let url = format!(
         "http://127.0.0.1:{}/fetched.toml",
@@ -202,8 +202,26 @@ fn serve(text: &'static str) -> String {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("bound request read");
+            let mut request = BufReader::new(&mut stream);
+            let length = request
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .filter_map(|header| {
+                    let (name, value) = header.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<u64>().ok())
+                        .flatten()
+                })
+                .last()
+                .unwrap_or(0);
+            if std::io::copy(&mut request.take(length), &mut std::io::sink()).ok() != Some(length) {
+                continue;
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
