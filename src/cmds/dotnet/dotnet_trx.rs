@@ -277,10 +277,20 @@ fn is_trx(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("trx"))
 }
 
+/// Repository and build output never holds the results of the run.
+fn is_build_or_vcs_dir(name: &std::ffi::OsStr) -> bool {
+    [".git", "bin", "obj"]
+        .iter()
+        .any(|skipped| name == *skipped)
+}
+
 fn trx_paths(dir: &Path) -> impl Iterator<Item = PathBuf> {
     walkdir::WalkDir::new(dir)
         .min_depth(1)
         .into_iter()
+        .filter_entry(|entry| {
+            !(entry.file_type().is_dir() && is_build_or_vcs_dir(entry.file_name()))
+        })
         .flatten()
         .filter(|entry| is_trx(entry.path()))
         .map(walkdir::DirEntry::into_path)
@@ -570,6 +580,22 @@ mod tests {
             1
         );
         assert_eq!(run.latest_in_dir(root.path()).unwrap().passed, 1);
+    }
+
+    #[test]
+    fn trx_walk_skips_build_and_repository_directories() {
+        let root = crate::core::test_isolation::tempdir();
+        for skipped in [".git", "bin", "obj"] {
+            for parent in [root.path().to_path_buf(), root.path().join("nested")] {
+                let dir = parent.join(skipped);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("stale.trx"), UNTIMED_TRX).unwrap();
+            }
+        }
+        let kept = root.path().join("nested").join("kept.trx");
+        fs::write(&kept, UNTIMED_TRX).unwrap();
+        let found: Vec<PathBuf> = trx_paths(root.path()).collect();
+        assert_eq!(found, [kept]);
     }
 
     #[test]
