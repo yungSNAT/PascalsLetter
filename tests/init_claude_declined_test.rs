@@ -262,7 +262,8 @@ fn init_records_the_terminal_telemetry_choice_and_does_not_ask_again() {
 mod onramp {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+
+    const PROXY_BASE: &str = "http://127.0.0.1:8080";
 
     fn registered_home(home: &Path) -> std::path::PathBuf {
         run(home, &["init", "-g", "--auto-patch"]);
@@ -276,26 +277,27 @@ mod onramp {
         )
         .expect("write fixture gateway settings");
 
-        // The on-ramp checks that the package is installed before asking.
-        // The fixture cannot start a daemon.
+        // Use an inert file to represent an installed daemon.
         let bin = home.join("bin");
         fs::create_dir(&bin).expect("create a fixture bin directory");
         let built = common::rtk_command();
         fs::copy(built.get_program(), bin.join("rtk")).expect("copy the built rtk");
-        let proxy = bin.join("rtk-proxy");
-        fs::write(&proxy, "#!/bin/sh\nexit 91\n").expect("write a stub proxy");
-        fs::set_permissions(proxy, fs::Permissions::from_mode(0o700))
-            .expect("mark stub executable");
+        fs::write(bin.join("rtk-proxy"), b"fixture proxy").expect("write fixture proxy");
         settings
     }
 
-    fn init(home: &Path, replies: &[u8]) -> common::tty::Run {
+    fn terminal_init(home: &Path, replies: &[u8]) -> common::tty::Run {
         let bin = home.join("bin");
         let mut rtk = Command::new(bin.join("rtk"));
         common::isolate_rtk_in(&mut rtk, home);
         rtk.args(["init", "-g"]).env("PATH", bin);
         let output = common::tty::run(rtk, replies);
         assert!(output.success, "{}\n{}", output.screen, output.stderr);
+        output
+    }
+
+    fn init(home: &Path, replies: &[u8]) -> common::tty::Run {
+        let output = terminal_init(home, replies);
         assert!(
             output.stderr.contains("Replace it with the RTK proxy?"),
             "{}",
@@ -322,6 +324,123 @@ mod onramp {
             assert_eq!(fs::read(&settings).expect("read gateway settings"), before);
             assert!(!home.path().join(".config/rtk/pipeline.toml").exists());
         }
+    }
+
+    #[test]
+    fn session_autostart_keeps_user_hooks_and_is_only_registered_once() {
+        let home = common::tempdir();
+        let settings = registered_home(home.path());
+        let mut expected: serde_json::Value =
+            serde_json::from_slice(&fs::read(&settings).expect("read settings"))
+                .expect("parse settings");
+        expected["env"]["OTHER_SETTING"] = serde_json::json!("keep");
+        expected["hooks"]["SessionStart"] = serde_json::json!([{
+            "hooks": [{"type": "command", "command": "echo user-start"}]
+        }]);
+        let before = serde_json::to_vec(&expected).expect("serialise settings");
+        fs::write(&settings, &before).expect("write user hook and environment");
+
+        let result = init(home.path(), b"yes\n1\nn\n");
+        assert!(
+            result.screen.contains("SessionStart hook registered"),
+            "{}",
+            result.screen
+        );
+        expected["env"]["ANTHROPIC_BASE_URL"] = serde_json::json!(PROXY_BASE);
+        expected["hooks"]["SessionStart"]
+            .as_array_mut()
+            .expect("session hooks")
+            .push(serde_json::json!({
+                "hooks": [{"type": "command", "command": "rtk hook claude"}]
+            }));
+        let saved = fs::read(&settings).expect("read updated settings");
+        let actual: serde_json::Value = serde_json::from_slice(&saved).expect("parse settings");
+        assert_eq!(actual, expected);
+        assert_eq!(
+            fs::read(settings.with_extension("json.bak")).expect("read backup"),
+            before
+        );
+        let pipeline = fs::read_to_string(home.path().join(".config/rtk/pipeline.toml"))
+            .expect("read created pipeline");
+        let pipeline: toml::Value = toml::from_str(&pipeline).expect("parse pipeline");
+        assert_eq!(pipeline["pipeline"]["extends"].as_str(), Some("rtk:proxy"));
+
+        let again = terminal_init(home.path(), b"n\n");
+        assert!(
+            !again.stderr.contains("How should the daemon come back"),
+            "{}",
+            again.stderr
+        );
+        assert_eq!(
+            fs::read(&settings).expect("read settings after repeat init"),
+            saved
+        );
+    }
+
+    #[test]
+    fn export_only_preserves_existing_routing_and_pipeline() {
+        let home = common::tempdir();
+        let settings = registered_home(home.path());
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&fs::read(&settings).expect("read settings"))
+                .expect("parse settings");
+        root["env"]["ANTHROPIC_BASE_URL"] = serde_json::json!(PROXY_BASE);
+        let before = serde_json::to_vec(&root).expect("serialise configured settings");
+        fs::write(&settings, &before).expect("write configured settings");
+        let pipeline = home.path().join(".config/rtk/pipeline.toml");
+        let existing = b"schema_version = 1\n\n[pipeline]\nextends = \"rtk:default\"\n";
+        fs::write(&pipeline, existing).expect("write existing pipeline");
+
+        let result = terminal_init(home.path(), b"3\nn\n");
+        assert!(
+            result.stderr.contains("nothing restarts the daemon"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains("Replace it with the RTK proxy?"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result
+                .screen
+                .contains(&format!("export ANTHROPIC_BASE_URL={PROXY_BASE}")),
+            "{}",
+            result.screen
+        );
+        assert!(
+            result.screen.contains("Add `extends = \"rtk:proxy\"`"),
+            "{}",
+            result.screen
+        );
+        assert_eq!(fs::read(&settings).expect("read settings"), before);
+        assert_eq!(
+            fs::read(&pipeline).expect("read existing pipeline"),
+            existing
+        );
+    }
+
+    #[test]
+    fn missing_proxy_keeps_the_existing_gateway() {
+        let home = common::tempdir();
+        let settings = registered_home(home.path());
+        let before = fs::read(&settings).expect("read gateway settings");
+        fs::remove_file(home.path().join("bin/rtk-proxy")).expect("remove fixture proxy");
+
+        let result = terminal_init(home.path(), b"n\n");
+        assert!(
+            result.stderr.contains("rtk-proxy is not installed"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            !result.stderr.contains("Replace it with the RTK proxy?"),
+            "{}",
+            result.stderr
+        );
+        assert_eq!(fs::read(&settings).expect("read settings"), before);
+        assert!(!home.path().join(".config/rtk/pipeline.toml").exists());
     }
 
     #[test]
